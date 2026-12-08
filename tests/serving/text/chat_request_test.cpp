@@ -228,6 +228,8 @@ std::string Describe(const ChatRequest& chat) {
     out << "  no cache_persist\n";
   if (!chat.response_format_prompt)
     out << "  no response_format_prompt\n";
+  if (!chat.cache_capture)
+    out << "  no cache_capture\n";
   if (chat.return_progress)
     out << "  progress\n";
   for (const auto& stop : chat.stop_sequences)
@@ -654,6 +656,23 @@ const std::vector<Case>& ChatCases() {
        "rejected 400 Bad Request {\"error\":{\"message\":\"'response_format_"
        "prompt' must be a boolean\",\"type\":\"invalid_request_error\","
        "\"code\":\"invalid_response_format_prompt\"}}\n"
+       "log: model:m"},
+      {"chat: cache_capture false",
+       ChatApi::kChat,
+       {},
+       User(R"("hi")") + R"(,"cache_capture":false})",
+       "accepted model=m max=-\n"
+       "  user content=hi\n"
+       "  no cache_capture\n"
+       "  sampling\n"
+       "log: model:m"},
+      {"chat: cache_capture invalid",
+       ChatApi::kChat,
+       {},
+       User(R"("hi")") + R"(,"cache_capture":"false"})",
+       "rejected 400 Bad Request {\"error\":{\"message\":\"'cache_capture' "
+       "must be a boolean\",\"type\":\"invalid_request_error\",\"code\":"
+       "\"invalid_cache_capture\"}}\n"
        "log: model:m"},
       {"chat: stop",
        ChatApi::kChat,

@@ -28,6 +28,7 @@ pub enum Op {
     NamespaceKey = 22,
     NamespaceValue = 23,
     ResponseFormatPrompt = 24,
+    CacheCapture = 25,
     Tool = 30,
     ToolDescription = 31,
     ToolParameters = 32,

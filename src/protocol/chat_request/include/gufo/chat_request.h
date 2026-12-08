@@ -135,6 +135,7 @@ typedef enum GufoChatOp {
   GUFO_CHAT_OP_NAMESPACE_KEY = 22,          /* [text] */
   GUFO_CHAT_OP_NAMESPACE_VALUE = 23,        /* [text] */
   GUFO_CHAT_OP_RESPONSE_FORMAT_PROMPT = 24, /* [int] */
+  GUFO_CHAT_OP_CACHE_CAPTURE = 25,          /* [int] */
   /* Appends a ChatTool after the request's current ones. */
   GUFO_CHAT_OP_TOOL = 30,             /* [text] name */
   GUFO_CHAT_OP_TOOL_DESCRIPTION = 31, /* [text] */

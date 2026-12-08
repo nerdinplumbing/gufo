@@ -214,6 +214,7 @@ pub struct Draft {
     pub cache_prompt: Option<bool>,
     pub cache_persist: Option<bool>,
     pub response_format_prompt: Option<bool>,
+    pub cache_capture: Option<bool>,
     pub return_progress: Option<bool>,
     pub add_vision_id: Option<bool>,
     pub reasoning: Reasoning,
@@ -231,6 +232,7 @@ impl Draft {
             cache_prompt: None,
             cache_persist: None,
             response_format_prompt: None,
+            cache_capture: None,
             return_progress: None,
             add_vision_id: None,
             reasoning,
@@ -253,6 +255,7 @@ impl Draft {
             (Op::CachePrompt, self.cache_prompt),
             (Op::CachePersist, self.cache_persist),
             (Op::ResponseFormatPrompt, self.response_format_prompt),
+            (Op::CacheCapture, self.cache_capture),
             (Op::ReturnProgress, self.return_progress),
             (Op::AddVisionId, self.add_vision_id),
         ];

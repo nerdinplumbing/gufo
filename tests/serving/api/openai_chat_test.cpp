@@ -167,7 +167,7 @@ public:
   Result complete(std::string_view, std::size_t,
                   const gufo::sampling::SamplingConfig&,
                   const CancellationCheck&, const TokenCallback&,
-                  std::string_view, const std::vector<std::string>&, bool,
+                  std::string_view, const std::vector<std::string>&, bool, bool,
                   bool) override {
     return {};
   }
@@ -581,6 +581,40 @@ void TestResponseFormatPromptOption() {
                      std::string::npos,
                  "a non-boolean response_format_prompt names its error code");
         }
+      }
+    }
+  }
+}
+
+void TestCacheCaptureOption() {
+  for (bool stream : {false, true}) {
+    for (const auto value : {"true", "false", "null", "0", "\"false\""}) {
+      FakeBackend backend;
+      auto response = gufo::server::HandleOpenAiChat(
+          Request(
+              std::string(
+                  R"({"model":"test-model","messages":[{"role":"user","content":"hello"}],"stream":)") +
+              (stream ? "true" : "false") + R"(,"cache_capture":)" + value +
+              "}"),
+          backend);
+      const bool valid = std::string_view(value) == "true" ||
+                         std::string_view(value) == "false" ||
+                         std::string_view(value) == "null";
+      Expect(response.status == (valid ? 200 : 400),
+             "cache_capture accepts only JSON booleans or null");
+      if (valid) {
+        if (response.streaming_body)
+          response.streaming_body([](std::string_view) { return true; });
+        Expect(backend.last_request.cache_capture ==
+                   (std::string_view(value) != "false"),
+               "cache_capture reaches both buffered and streaming backends");
+        Expect(backend.last_request.cache_prompt,
+               "cache_capture leaves prompt reuse enabled");
+        Expect(backend.last_request.cache_persist,
+               "cache_capture leaves cache_persist unchanged");
+      } else {
+        Expect(response.body.find("invalid_cache_capture") != std::string::npos,
+               "a non-boolean cache_capture names its error code");
       }
     }
   }
@@ -8084,6 +8118,7 @@ int main() {
   TestCachePromptOption();
   TestCachePersistOption();
   TestResponseFormatPromptOption();
+  TestCacheCaptureOption();
   TestToolChoiceEnforcement();
   TestStructuredRequiredHoldsCallSeparator();
   TestStreamingIsLive();

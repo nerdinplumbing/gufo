@@ -392,18 +392,28 @@ private:
       SetError(error, "Qwen3-TTS Base encoders are not initialized");
       return nullptr;
     }
-    if (base_audio_features_ != nullptr &&
-        SameAudio(base_audio_features_->audio, audio)) {
-      return base_audio_features_.get();
+    for (auto it = base_audio_cache_.begin(); it != base_audio_cache_.end();
+         ++it) {
+      if (SameAudio((*it)->audio, audio)) {
+        if (it != base_audio_cache_.begin()) {
+          std::rotate(base_audio_cache_.begin(), it, it + 1);
+        }
+        return base_audio_cache_.front().get();
+      }
     }
 
     SpeakerEncoderOutput speaker;
     if (!speaker_encoder_->Encode(audio, &speaker, error)) {
       return nullptr;
     }
-    base_audio_features_ = std::make_unique<BaseAudioFeatures>(
-        BaseAudioFeatures{audio, std::move(speaker), nullptr});
-    return base_audio_features_.get();
+    base_audio_cache_.insert(
+        base_audio_cache_.begin(),
+        std::make_unique<BaseAudioFeatures>(
+            BaseAudioFeatures{audio, std::move(speaker), nullptr}));
+    if (base_audio_cache_.size() > kMaxCachedBaseVoices) {
+      base_audio_cache_.pop_back();
+    }
+    return base_audio_cache_.front().get();
   }
 
   [[nodiscard]] bool PrepareBaseReference(
@@ -514,11 +524,12 @@ private:
   PromptBuilder prompt_builder_{nullptr};
   Tokenizer tokenizer_;
   SynthesisDevice device_{SynthesisDevice::kGpu};
+  static constexpr std::size_t kMaxCachedBaseVoices = 8;
   std::unique_ptr<TalkerBackend> talker_;
   std::unique_ptr<SpeechDecoderBackend> decoder_;
   std::unique_ptr<SpeechEncoderBackend> speech_encoder_;
   std::unique_ptr<SpeakerEncoderBackend> speaker_encoder_;
-  std::unique_ptr<BaseAudioFeatures> base_audio_features_;
+  std::vector<std::unique_ptr<BaseAudioFeatures>> base_audio_cache_;
 };
 
 std::unique_ptr<SynthesisHipRuntime> SynthesisHipRuntime::Create(

@@ -862,6 +862,39 @@ struct TalkerHipRuntime::Impl {
     }
   }
 
+  /// Runs gate+up projections and BF16 SwiGLU into a non-aliasing BF16 buffer,
+  /// returning the pointer to pass into the down projection.
+  [[nodiscard]] const hip_bfloat16* DecodeGemmSwiGlu(
+      const DecodeMatrix& gate_matrix, const DecodeMatrix& up_matrix,
+      const void* inputs_bfloat16, std::size_t batch, std::size_t rows,
+      std::size_t columns) {
+    auto* ffn_bf16 = reinterpret_cast<hip_bfloat16*>(gate.get());
+    if (gate_matrix.format == up_matrix.format) {
+      if (gate_matrix.format == TalkerQuantMode::kQ4_1 &&
+          LaunchSplitQ4_1GemvSwiGlu(
+              gate_matrix.q4_qs.get(), gate_matrix.q4_scales_mins.get(),
+              up_matrix.q4_qs.get(), up_matrix.q4_scales_mins.get(),
+              inputs_bfloat16, ffn_bf16, batch, rows, columns, stream)) {
+        return ffn_bf16;
+      }
+      if (gate_matrix.format == TalkerQuantMode::kQ8_0 &&
+          LaunchSplitQ8_0GemvSwiGlu(
+              gate_matrix.q8_qs.get(), gate_matrix.q8_scales.get(),
+              up_matrix.q8_qs.get(), up_matrix.q8_scales.get(), inputs_bfloat16,
+              ffn_bf16, batch, rows, columns, stream)) {
+        return ffn_bf16;
+      }
+    }
+    const std::array<DecodeGemvGroup, 2> gate_up{{
+        {&gate_matrix, gate.get(), rows},
+        {&up_matrix, up.get(), rows},
+    }};
+    DecodeGemmGrouped(gate_up, inputs_bfloat16, batch, columns);
+    LaunchBfloat16SwiGlu(gate.get(), up.get(), nullptr, bfloat16_scratch.get(),
+                         batch * rows, stream);
+    return bfloat16_scratch.get();
+  }
+
   /// Normalizes and rotates q/k and rounds v in one launch where the head fits
   /// a workgroup, otherwise falls back to the separate kernels.
   /// Returns true when the fused kernel also filled the attention cache, which
@@ -1113,7 +1146,6 @@ struct TalkerHipRuntime::Impl {
                                     std::size_t head_index, bool round_logits) {
     const auto& config = model.config.code_predictor;
     const std::size_t context = model.config.talker.num_code_groups;
-    const std::size_t ffn_elements = tokens * config.intermediate_size;
     RmsNormToBfloat16(hidden.get(),
                       predictor_layers.front().input_norm.values.get(), tokens,
                       config.hidden_size, config.rms_norm_eps);
@@ -1143,17 +1175,11 @@ struct TalkerHipRuntime::Impl {
       ResidualAddNormToBfloat16(attention_output.get(),
                                 weights.post_norm.values.get(), tokens,
                                 config.hidden_size, config.rms_norm_eps);
-      const std::array<DecodeGemvGroup, 2> gate_up{{
-          {&weights.gate, gate.get(), config.intermediate_size},
-          {&weights.up, up.get(), config.intermediate_size},
-      }};
-      DecodeGemmGrouped(gate_up, bfloat16_scratch.get(), tokens,
-                        config.hidden_size);
-      LaunchBfloat16SwiGlu(gate.get(), up.get(), nullptr,
-                           bfloat16_scratch.get(), ffn_elements, stream);
-      DecodeGemm(weights.down, bfloat16_scratch.get(),
-                 feed_forward_output.get(), tokens, config.hidden_size,
-                 config.intermediate_size);
+      const hip_bfloat16* ffn_input = DecodeGemmSwiGlu(
+          weights.gate, weights.up, bfloat16_scratch.get(), tokens,
+          config.intermediate_size, config.hidden_size);
+      DecodeGemm(weights.down, ffn_input, feed_forward_output.get(), tokens,
+                 config.hidden_size, config.intermediate_size);
       // The next layer opens with an RMSNorm, so the trailing residual folds
       // into it; the last layer folds into the predictor's final norm.
       ResidualAddNormToBfloat16(
@@ -1335,7 +1361,6 @@ struct TalkerHipRuntime::Impl {
   void LaunchTalkerTokenIndirectBody(std::size_t shared_capacity) {
     const auto& config = model.config.talker;
     constexpr std::size_t tokens = 1;
-    const std::size_t ffn_elements = config.intermediate_size;
 
     RmsNormToBfloat16(hidden.get(), layers.front().input_norm.values.get(),
                       tokens, config.hidden_size, config.rms_norm_eps);
@@ -1366,17 +1391,11 @@ struct TalkerHipRuntime::Impl {
       ResidualAddNormToBfloat16(attention_output.get(),
                                 weights.post_norm.values.get(), tokens,
                                 config.hidden_size, config.rms_norm_eps);
-      const std::array<DecodeGemvGroup, 2> gate_up{{
-          {&weights.gate, gate.get(), config.intermediate_size},
-          {&weights.up, up.get(), config.intermediate_size},
-      }};
-      DecodeGemmGrouped(gate_up, bfloat16_scratch.get(), tokens,
-                        config.hidden_size);
-      LaunchBfloat16SwiGlu(gate.get(), up.get(), nullptr,
-                           bfloat16_scratch.get(), ffn_elements, stream);
-      DecodeGemm(weights.down, bfloat16_scratch.get(),
-                 feed_forward_output.get(), tokens, config.hidden_size,
-                 config.intermediate_size);
+      const hip_bfloat16* ffn_input = DecodeGemmSwiGlu(
+          weights.gate, weights.up, bfloat16_scratch.get(), tokens,
+          config.intermediate_size, config.hidden_size);
+      DecodeGemm(weights.down, ffn_input, feed_forward_output.get(), tokens,
+                 config.hidden_size, config.intermediate_size);
       // The next layer opens with an RMSNorm, so the trailing residual folds
       // into it; the last layer folds into the talker's final norm.
       ResidualAddNormToBfloat16(

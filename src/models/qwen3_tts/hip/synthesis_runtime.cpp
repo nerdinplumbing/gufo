@@ -283,7 +283,11 @@ private:
     if (device_ == SynthesisDevice::kNpu) {
       decoder_ = npu::SpeechDecoderNpuRuntime::Create(model_root, error);
     } else {
-      decoder_ = SpeechDecoderHipRuntime::Create(model_root, error);
+      const auto decoder_precision = quant_ == TalkerQuantMode::kBf16
+                                         ? SpeechDecoderPrecision::kF32
+                                         : SpeechDecoderPrecision::kF16Wmma;
+      decoder_ =
+          SpeechDecoderHipRuntime::Create(model_root, error, decoder_precision);
     }
     if (decoder_ == nullptr) {
       return false;

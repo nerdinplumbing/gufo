@@ -93,6 +93,7 @@ struct InferenceBackend::Impl {
     std::uint32_t max_context{0};
     bool supports_images{false};
     ReasoningOptions reasoning_defaults;
+    bool response_format_prompt_default{true};
     std::string model_path;
     std::string build_info;
   };
@@ -478,6 +479,15 @@ ReasoningOptions InferenceBackend::reasoning_defaults() const {
 #endif
 }
 
+bool InferenceBackend::response_format_prompt_default() const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  return state != nullptr ? state->response_format_prompt_default : true;
+#else
+  return true;
+#endif
+}
+
 InferenceBackend::InitialOutputState InferenceBackend::initial_output_state(
     const ChatRequest& request) const {
 #if defined(ENGINE_ENABLE_HIP)
@@ -579,6 +589,20 @@ void InferenceBackend::set_reasoning_defaults(
   impl_->state = std::move(updated);
 #else
   (void)reasoning;
+#endif
+}
+
+void InferenceBackend::set_response_format_prompt_default(bool enabled) {
+#if defined(ENGINE_ENABLE_HIP)
+  const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+  if (impl_->state == nullptr) {
+    return;
+  }
+  auto updated = std::make_shared<Impl::State>(*impl_->state);
+  updated->response_format_prompt_default = enabled;
+  impl_->state = std::move(updated);
+#else
+  (void)enabled;
 #endif
 }
 

@@ -351,6 +351,9 @@ struct Decoder {
       case GUFO_CHAT_OP_CACHE_PERSIST:
         chat.cache_persist = on;
         return;
+      case GUFO_CHAT_OP_RESPONSE_FORMAT_PROMPT:
+        chat.response_format_prompt = on;
+        return;
       case GUFO_CHAT_OP_RETURN_PROGRESS:
         chat.return_progress = on;
         return;
@@ -603,6 +606,8 @@ ChatDecodeEnvironment ChatEnvironment(const TextGenerationBackend& backend) {
       .model_id = backend.model_id(),
       .accepts_images = backend.supports_images(),
       .reasoning_defaults = backend.reasoning_defaults(),
+      .response_format_prompt_default =
+          backend.response_format_prompt_default(),
       .sampling_defaults = backend.sampling_defaults(),
       .serves_model =
           [&backend](std::string_view name) {
@@ -626,6 +631,8 @@ std::optional<HttpResponse> DecodeChatRequest(
   core::ImageReadBudget budget;
   budget.accepts_images = environment.accepts_images;
   Decoder decoder(environment, budget);
+  decoder.pending.chat.response_format_prompt =
+      environment.response_format_prompt_default;
   const GufoChatDefaults defaults{
       .model_id = {Bytes(environment.model_id), environment.model_id.size()},
       .reasoning = ToC(environment.reasoning_defaults),

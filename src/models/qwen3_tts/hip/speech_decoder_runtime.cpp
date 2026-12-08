@@ -1082,8 +1082,9 @@ struct SpeechDecoderHipRuntime::Impl {
   hipStream_t stream{nullptr};
   F32Gemm gemm;
   Workspace workspace;
+  static constexpr std::size_t kMaxCachedReferenceHistories = 4;
   DecoderHistory history;
-  std::unique_ptr<DecoderHistory> reference_history;
+  std::vector<std::unique_ptr<DecoderHistory>> reference_histories;
   DecoderHistory* active_history{nullptr};
 
   CodebookWeights semantic_codebook;
@@ -1278,12 +1279,15 @@ bool SpeechDecoderHipRuntime::DecodeAfterReference(
   try {
     if (prefix_frames != 0) {
       const auto prefix = codes.first(prefix_frames * kCodeGroups);
-      auto& saved = impl_->reference_history;
+      auto& saved_list = impl_->reference_histories;
       const std::size_t width =
           impl_->model.config.speech_tokenizer.num_attention_heads *
           impl_->model.config.speech_tokenizer.head_dim;
-      if (saved == nullptr || saved->codes.size() != prefix.size() ||
-          !std::equal(prefix.begin(), prefix.end(), saved->codes.begin())) {
+      auto found = std::ranges::find_if(saved_list, [&](const auto& entry) {
+        return entry->codes.size() == prefix.size() &&
+               std::equal(prefix.begin(), prefix.end(), entry->codes.begin());
+      });
+      if (found == saved_list.end()) {
         SpeechDecoderOutput discarded;
         if (!DecodeIncremental(prefix, prefix_frames, 0, &discarded, error))
           return false;
@@ -1292,10 +1296,17 @@ bool SpeechDecoderHipRuntime::DecodeAfterReference(
                               impl_->stream);
         RequireHip(hipStreamSynchronize(impl_->stream),
                    "capture decoder reference state");
-        saved = std::move(replacement);
+        saved_list.insert(saved_list.begin(), std::move(replacement));
+        if (saved_list.size() > Impl::kMaxCachedReferenceHistories) {
+          saved_list.pop_back();
+        }
       } else {
-        impl_->history.CopyFrom(
-            *saved, width, kChunkFrames + kLeftContextFrames, impl_->stream);
+        if (found != saved_list.begin()) {
+          std::rotate(saved_list.begin(), found, found + 1);
+        }
+        impl_->history.CopyFrom(*saved_list.front(), width,
+                                kChunkFrames + kLeftContextFrames,
+                                impl_->stream);
       }
     }
     if (!DecodeIncremental(codes, frames, prefix_frames, output, error))

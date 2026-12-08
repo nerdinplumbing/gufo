@@ -244,8 +244,7 @@ impl Session {
         };
         if !self.dual_track_active {
             self.dual_track_pending.push_str(text);
-            if self.dual_track_pending.bytes().all(|b| matches!(b, b' ' | b'\r' | b'\n' | b'\t'))
-            {
+            if self.dual_track_pending.bytes().all(|b| matches!(b, b' ' | b'\r' | b'\n' | b'\t')) {
                 return Ok(());
             }
             let config = self.config.as_ref().expect("configured before speaking");
@@ -287,9 +286,8 @@ impl Session {
         };
         checked(host.dual_track_finish())?;
         let utterance = self.utterance;
-        let done = format!(
-            r#"{{"type":"audio.done","utterance_index":{utterance},"sentence_index":0}}"#
-        );
+        let done =
+            format!(r#"{{"type":"audio.done","utterance_index":{utterance},"sentence_index":0}}"#);
         if !host.send_text(&done) {
             return Err(Stop::Close(FAILED));
         }

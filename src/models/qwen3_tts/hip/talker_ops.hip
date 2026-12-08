@@ -96,10 +96,9 @@ __device__ __forceinline__ void Bfloat16AttentionBody(
   constexpr unsigned int kWaves = Threads / 32U;
   const unsigned int lane = static_cast<unsigned int>(tid & 31U);
   const unsigned int wave = static_cast<unsigned int>(tid >> 5U);
-  __shared__ float wave_reduce[kWaves];
+  __shared__ float reduction[Threads];
+  __shared__ float wave_max[kWaves];
   __shared__ float s_max;
-  __shared__ float s_inv;
-  __shared__ float4 wave_pv[kWaves][32];
   const auto dot_at = [&](std::size_t token, std::size_t begin,
                           std::size_t step) {
     const auto* key = reinterpret_cast<const float4*>(key_cache + cache_base +
@@ -127,6 +126,8 @@ __device__ __forceinline__ void Bfloat16AttentionBody(
           static_cast<float>(hip_bfloat16(dot_at(p, 0, 1))) * scale));
   }
   __syncthreads();
+  // fmaxf is associative and commutative, so wave-shuffle max reduction
+  // eliminates 7 workgroup barriers while remaining bit-identical.
   float maximum = -std::numeric_limits<float>::infinity();
   for (std::size_t p = tid; p < visible; p += blockDim.x)
     maximum = fmaxf(maximum, scores[p]);
@@ -134,10 +135,10 @@ __device__ __forceinline__ void Bfloat16AttentionBody(
   for (int offset = 16; offset > 0; offset >>= 1)
     maximum = fmaxf(maximum, __shfl_xor(maximum, offset, 32));
   if (lane == 0U)
-    wave_reduce[wave] = maximum;
+    wave_max[wave] = maximum;
   __syncthreads();
   if (wave == 0U) {
-    float m = lane < kWaves ? wave_reduce[lane]
+    float m = lane < kWaves ? wave_max[lane]
                             : -std::numeric_limits<float>::infinity();
 #pragma unroll
     for (unsigned int offset = kWaves / 2; offset > 0; offset >>= 1)
@@ -153,67 +154,23 @@ __device__ __forceinline__ void Bfloat16AttentionBody(
     scores[p] = w;
     total += w;
   }
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1)
-    total += __shfl_xor(total, offset, 32);
-  if (lane == 0U)
-    wave_reduce[wave] = total;
+  reduction[tid] = total;
   __syncthreads();
-  if (wave == 0U) {
-    float s = lane < kWaves ? wave_reduce[lane] : 0.0F;
-#pragma unroll
-    for (unsigned int offset = kWaves / 2; offset > 0; offset >>= 1)
-      s += __shfl_xor(s, static_cast<int>(offset), 32);
-    if (lane == 0U)
-      s_inv = 1.0F / s;
+  for (std::size_t stride = blockDim.x / 2; stride != 0; stride /= 2) {
+    if (tid < stride)
+      reduction[tid] += reduction[tid + stride];
+    __syncthreads();
   }
-  __syncthreads();
-  const float inverse = s_inv;
+  const float inverse = 1.0F / reduction[0];
   // PyTorch eager attention casts the FP32 softmax back to BF16 before P @ V.
   for (std::size_t p = tid; p < visible; p += blockDim.x)
     scores[p] = static_cast<float>(hip_bfloat16(scores[p] * inverse));
   __syncthreads();
-  const std::size_t vec_dim = head_dim / 4;
-  if (vec_dim <= 32) {
-    if (lane < vec_dim) {
-      const auto* v_base =
-          reinterpret_cast<const float4*>(value_cache + cache_base);
-      float4 acc = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-      for (std::size_t p = wave; p < visible; p += kWaves) {
-        const float w = scores[p];
-        const float4 v = v_base[p * vec_dim + lane];
-        acc.x = fmaf(w, v.x, acc.x);
-        acc.y = fmaf(w, v.y, acc.y);
-        acc.z = fmaf(w, v.z, acc.z);
-        acc.w = fmaf(w, v.w, acc.w);
-      }
-      wave_pv[wave][lane] = acc;
-    }
-    __syncthreads();
-    if (wave == 0U && lane < vec_dim) {
-      float4 sum = wave_pv[0][lane];
-#pragma unroll
-      for (unsigned int w = 1; w < kWaves; ++w) {
-        const float4 part = wave_pv[w][lane];
-        sum.x += part.x;
-        sum.y += part.y;
-        sum.z += part.z;
-        sum.w += part.w;
-      }
-      hip_bfloat16* out =
-          output + (row * heads + head) * head_dim + (lane * 4U);
-      out[0] = hip_bfloat16(sum.x);
-      out[1] = hip_bfloat16(sum.y);
-      out[2] = hip_bfloat16(sum.z);
-      out[3] = hip_bfloat16(sum.w);
-    }
-  } else {
-    for (std::size_t d = tid; d < head_dim; d += blockDim.x) {
-      float result = 0;
-      for (std::size_t p = 0; p < visible; ++p)
-        result += scores[p] * value_cache[cache_base + p * head_dim + d];
-      output[(row * heads + head) * head_dim + d] = hip_bfloat16(result);
-    }
+  for (std::size_t d = tid; d < head_dim; d += blockDim.x) {
+    float result = 0;
+    for (std::size_t p = 0; p < visible; ++p)
+      result += scores[p] * value_cache[cache_base + p * head_dim + d];
+    output[(row * heads + head) * head_dim + d] = hip_bfloat16(result);
   }
 }
 
@@ -481,89 +438,12 @@ __launch_bounds__(256) __global__ void Bfloat16ResidualAddRMSNormKernel(
       update == nullptr ? nullptr : update + (batch * dimension);
   hip_bfloat16* output_row = output + (batch * dimension);
 
-  const bool can_vec4 =
-      dimension <= 2048U && (dimension & 3U) == 0U &&
-      (reinterpret_cast<std::uintptr_t>(row) & 15U) == 0U &&
-      (update_row == nullptr ||
-       (reinterpret_cast<std::uintptr_t>(update_row) & 15U) == 0U) &&
-      (weight == nullptr ||
-       (reinterpret_cast<std::uintptr_t>(weight) & 15U) == 0U) &&
-      (reinterpret_cast<std::uintptr_t>(output_row) & 7U) == 0U;
-
-  if (can_vec4) {
-    const std::size_t vec_dim = dimension >> 2U;
-    auto* row4 = reinterpret_cast<float4*>(row);
-    const auto* upd4 = reinterpret_cast<const float4*>(update_row);
-    const auto* w4 = reinterpret_cast<const float4*>(weight);
-    auto* out2 = reinterpret_cast<uint2*>(output_row);
-
-    float4 cached[2];
-    std::uint32_t cached_count = 0U;
-    float sum_squared = 0.0F;
-    auto round_bf = [](float v) { return static_cast<float>(hip_bfloat16(v)); };
-    auto add_bf = [&](float a, float b) {
-      return round_bf(round_bf(a) + round_bf(b));
-    };
-    for (std::size_t vi = thread; vi < vec_dim; vi += 256U) {
-      const float4 lv = row4[vi];
-      float4 sv;
-      if (upd4 == nullptr) {
-        sv = make_float4(round_bf(lv.x), round_bf(lv.y), round_bf(lv.z),
-                         round_bf(lv.w));
-      } else {
-        const float4 uv = upd4[vi];
-        sv = make_float4(add_bf(lv.x, uv.x), add_bf(lv.y, uv.y),
-                         add_bf(lv.z, uv.z), add_bf(lv.w, uv.w));
-      }
-      row4[vi] = sv;
-      cached[cached_count++] = sv;
-      sum_squared = fmaf(sv.x, sv.x, sum_squared);
-      sum_squared = fmaf(sv.y, sv.y, sum_squared);
-      sum_squared = fmaf(sv.z, sv.z, sum_squared);
-      sum_squared = fmaf(sv.w, sv.w, sum_squared);
-    }
-
-    const unsigned int lane = static_cast<unsigned int>(thread & 31U);
-    const unsigned int wave = static_cast<unsigned int>(thread >> 5U);
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      sum_squared += __shfl_down(sum_squared, offset, 32);
-    }
-    __shared__ float wave_sums[8];
-    if (lane == 0U) {
-      wave_sums[wave] = sum_squared;
-    }
-    __syncthreads();
-    if (wave == 0U) {
-      float total = lane < 8U ? wave_sums[lane] : 0.0F;
-#pragma unroll
-      for (int offset = 4; offset > 0; offset >>= 1) {
-        total += __shfl_down(total, offset, 32);
-      }
-      if (lane == 0U) {
-        wave_sums[0] = rsqrtf((total / static_cast<float>(dimension)) + epsilon);
-      }
-    }
-    __syncthreads();
-    const float inverse_rms = wave_sums[0];
-
-    auto pack_bf16x2 = [](hip_bfloat16 lo, hip_bfloat16 hi) -> std::uint32_t {
-      return static_cast<std::uint32_t>(lo.data) |
-             (static_cast<std::uint32_t>(hi.data) << 16U);
-    };
-    for (std::uint32_t j = 0; j < cached_count; ++j) {
-      const std::size_t vi = thread + (static_cast<std::size_t>(j) * 256U);
-      const float4 sv = cached[j];
-      const float4 sc = w4 != nullptr ? w4[vi] : make_float4(1.0F, 1.0F, 1.0F, 1.0F);
-      const hip_bfloat16 o0(round_bf(sv.x * inverse_rms) * sc.x);
-      const hip_bfloat16 o1(round_bf(sv.y * inverse_rms) * sc.y);
-      const hip_bfloat16 o2(round_bf(sv.z * inverse_rms) * sc.z);
-      const hip_bfloat16 o3(round_bf(sv.w * inverse_rms) * sc.w);
-      out2[vi] = make_uint2(pack_bf16x2(o0, o1), pack_bf16x2(o2, o3));
-    }
-    return;
-  }
-
+  // Cache post-residual values in registers for hidden sizes up to 2048 so the
+  // second pass avoids re-reading `row` from global memory while preserving the
+  // exact upstream element order and FinishNormSum reduction.
+  constexpr std::uint32_t kMaxCached = 8U;
+  float cached[kMaxCached];
+  std::uint32_t cached_count = 0U;
   float sum_squared = 0.0F;
   for (std::size_t index = thread; index < dimension; index += blockDim.x) {
     const float left = static_cast<float>(hip_bfloat16(row[index]));
@@ -573,6 +453,9 @@ __launch_bounds__(256) __global__ void Bfloat16ResidualAddRMSNormKernel(
             : static_cast<float>(hip_bfloat16(
                   left + static_cast<float>(hip_bfloat16(update_row[index]))));
     row[index] = sum;
+    if (cached_count < kMaxCached) {
+      cached[cached_count++] = sum;
+    }
     sum_squared += sum * sum;
   }
 
@@ -582,10 +465,11 @@ __launch_bounds__(256) __global__ void Bfloat16ResidualAddRMSNormKernel(
   FinishNormSum(shared_sum);
   const float mean_squared = shared_sum[0] / static_cast<float>(dimension);
   const float inverse_rms = rsqrtf(mean_squared + epsilon);
+  std::uint32_t slot = 0U;
   for (std::size_t index = thread; index < dimension; index += blockDim.x) {
+    const float val = slot < cached_count ? cached[slot++] : row[index];
     const float scale = weight != nullptr ? weight[index] : 1.0F;
-    const float unit =
-        static_cast<float>(hip_bfloat16(row[index] * inverse_rms));
+    const float unit = static_cast<float>(hip_bfloat16(val * inverse_rms));
     output_row[index] = hip_bfloat16(unit * scale);
   }
 }

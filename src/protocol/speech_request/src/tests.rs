@@ -451,10 +451,7 @@ fn voice_blending_validates_components_and_presets() {
     );
     // Preset blend rejects per-request reference_audio just like a single preset.
     assert_eq!(
-        outcome(
-            r#"{"model":"m","input":"hi","voice":"it+emb","reference_audio":"ok"}"#,
-            &base()
-        ),
+        outcome(r#"{"model":"m","input":"hi","voice":"it+emb","reference_audio":"ok"}"#, &base()),
         "unsupported_field"
     );
 }

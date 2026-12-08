@@ -457,7 +457,7 @@ private:
                             bool flush) {
         const std::size_t pending = generated.frames - emitted_frames;
         if (pending == 0 ||
-            (!flush && pending < (emitted_frames == 0 ? 4 : 16)))
+            (!flush && pending < NextStreamChunkFrames(emitted_frames)))
           return true;
         if (IsCancelled(is_cancelled, &stream_error))
           return false;
@@ -516,6 +516,7 @@ private:
     std::atomic<bool> stream_failed{false};
     std::string stream_error;
     std::size_t streamed_samples = 0;
+    std::size_t completed_chunks = 0;
 
     std::thread decoder_worker([&] {
       std::size_t decoded_frames = 0;
@@ -543,6 +544,7 @@ private:
           if (stream_error.empty())
             stream_error = std::move(worker_error);
           stream_failed.store(true, std::memory_order_release);
+          queue_cv.notify_all();
           return;
         }
         SpeechDecoderOutput audio;
@@ -560,6 +562,7 @@ private:
           if (stream_error.empty())
             stream_error = std::move(worker_error);
           stream_failed.store(true, std::memory_order_release);
+          queue_cv.notify_all();
           return;
         }
         decoded_frames = total_frames;
@@ -569,9 +572,15 @@ private:
           if (stream_error.empty())
             stream_error = "Qwen3-TTS audio stream cancelled";
           stream_failed.store(true, std::memory_order_release);
+          queue_cv.notify_all();
           return;
         }
         streamed_samples += samples.size();
+        {
+          std::lock_guard<std::mutex> lock(queue_mutex);
+          ++completed_chunks;
+        }
+        queue_cv.notify_all();
       }
     });
 
@@ -614,13 +623,22 @@ private:
                          prompt.reference_codes.codes.end());
       job.codes.insert(job.codes.end(), generated.codes.begin(),
                        generated.codes.end());
+      const bool wait_first = (emitted_frames == 0);
       emitted_frames = generated.frames;
       {
-        std::lock_guard<std::mutex> lock(queue_mutex);
+        std::unique_lock<std::mutex> lock(queue_mutex);
         queue.push_back(std::move(job));
+        queue_cv.notify_one();
+        // Let the tiny 2-frame first chunk decode uncontested for minimal TTFA
+        // before overlapping talker frames with subsequent larger chunks.
+        if (wait_first) {
+          queue_cv.wait(lock, [&] {
+            return completed_chunks >= 1 ||
+                   stream_failed.load(std::memory_order_acquire);
+          });
+        }
       }
-      queue_cv.notify_one();
-      return true;
+      return !stream_failed.load(std::memory_order_acquire);
     };
 
     const CancellationCheck combined_cancel = [&] {

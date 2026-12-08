@@ -75,6 +75,15 @@ public:
           {}) = 0;
 };
 
+/// On-the-fly GPU decode weight quantization mode for the talker and code
+/// predictor. Prefill and embeddings remain exact BF16.
+enum class TalkerQuantMode {
+  kBf16,
+  kQ8_0,
+  kQ8Q4,
+  kQ4_1,
+};
+
 class TalkerHipRuntime : public TalkerBackend {
 public:
   ~TalkerHipRuntime();
@@ -86,7 +95,8 @@ public:
 
   [[nodiscard]] static std::unique_ptr<TalkerHipRuntime> Create(
       const std::string& model_root, std::size_t maximum_tokens,
-      std::string* error = nullptr);
+      std::string* error = nullptr,
+      TalkerQuantMode quant = TalkerQuantMode::kBf16);
 
   [[nodiscard]] bool Prefill(std::span<const float> input_embeddings,
                              std::size_t tokens, TalkerPrefillOutput* output,

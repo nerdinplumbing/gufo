@@ -143,6 +143,16 @@ constexpr std::size_t kBfloat16GemvMaxGroups = 3;
                                              std::size_t columns,
                                              hipStream_t stream);
 
+/// Fuses the gate and up projections with the BF16 SwiGLU activation into one
+/// dispatch. Each workgroup reduces one output row of both matrices in the
+/// same fixed order as `LaunchBfloat16Gemv`, shares the input loads between
+/// gate and up, and writes the BF16 result directly to `output_bfloat16` (which
+/// must not alias `inputs_bfloat16`).
+[[nodiscard]] bool LaunchBfloat16GemvSwiGlu(
+    const void* gate_weights_bfloat16, const void* up_weights_bfloat16,
+    const void* inputs_bfloat16, void* output_bfloat16, std::size_t batch,
+    std::size_t rows, std::size_t columns, hipStream_t stream);
+
 /// Batch-invariant BF16 WMMA GEMM (`output[b][row] = sum_k weights[row][k] *
 /// inputs[b][k]`). Accumulates in FP32 over strictly increasing 16-wide K
 /// steps with no split-K, so every output row is bit-identical regardless of

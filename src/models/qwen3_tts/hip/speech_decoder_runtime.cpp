@@ -376,6 +376,8 @@ struct ConvWeights {
 struct SnakeBetaWeights {
   const float* alpha{nullptr};
   const float* beta{nullptr};
+  DeviceBuffer<float> alpha_exp;
+  DeviceBuffer<float> beta_denom;
 };
 
 struct CodebookWeights {
@@ -667,10 +669,14 @@ struct SpeechDecoderHipRuntime::Impl {
   SnakeBetaWeights LoadSnakeBeta(std::string_view alpha_name,
                                  std::string_view beta_name,
                                  std::size_t channels) {
-    SnakeBetaWeights result{
-        .alpha = LoadVector(alpha_name, channels),
-        .beta = LoadVector(beta_name, channels),
-    };
+    SnakeBetaWeights result;
+    result.alpha = LoadVector(alpha_name, channels);
+    result.beta = LoadVector(beta_name, channels);
+    result.alpha_exp.Reset(channels);
+    result.beta_denom.Reset(channels);
+    LaunchPrepareSnakeBetaParams(result.alpha, result.beta,
+                                 result.alpha_exp.get(),
+                                 result.beta_denom.get(), channels, stream);
     return result;
   }
 
@@ -820,8 +826,9 @@ struct SpeechDecoderHipRuntime::Impl {
   void RunSnakeBeta(const SnakeBetaWeights& weights, const float* input,
                     float* output, std::size_t rows,
                     std::size_t columns) const {
-    LaunchSnakeBeta(input, weights.alpha, weights.beta, output, rows, columns,
-                    stream);
+    LaunchSnakeBetaPrecomputed(input, weights.alpha_exp.get(),
+                               weights.beta_denom.get(), output, rows, columns,
+                               stream);
   }
 
   void RunConv(const ConvWeights& weights, const float* input, float* output,
@@ -841,11 +848,8 @@ struct SpeechDecoderHipRuntime::Impl {
     const std::size_t rows = previous + input_length;
     const std::size_t stride = weights.transpose ? weights.stride : 1;
     const std::size_t input_elements = rows * weights.input_channels;
-    const std::size_t output_elements = rows * stride * weights.output_channels;
     if (workspace.history_input.size() < input_elements)
       workspace.history_input.Reset(input_elements);
-    if (workspace.history_output.size() < output_elements)
-      workspace.history_output.Reset(output_elements);
     float* joined = workspace.history_input.get();
     if (previous != 0) {
       RequireHip(
@@ -866,6 +870,29 @@ struct SpeechDecoderHipRuntime::Impl {
                        history.rows * weights.input_channels * sizeof(float),
                        hipMemcpyDeviceToDevice, stream),
         "retain convolution history");
+    if (!weights.transpose && !weights.depthwise) {
+      if (input_length != output_length) {
+        throw std::length_error("invalid Qwen3-TTS causal convolution length");
+      }
+      const std::size_t reduction = weights.input_channels * weights.kernel;
+      LaunchCausalConv1dIm2Col(
+          joined, workspace.columns.get(), rows, weights.input_channels,
+          output_length, weights.kernel, weights.dilation, stream, previous);
+      if (weights.weight_f16.size() != 0) {
+        gemm.RunHalf(weights.weight_f16.get(), workspace.columns.get(), output,
+                     weights.bias, output_length, weights.output_channels,
+                     reduction, stream);
+        return;
+      }
+      gemm.Run(weights.weight, workspace.columns.get(), output, output_length,
+               weights.output_channels, reduction, stream);
+      LaunchAddBias(output, weights.bias, output_length,
+                    weights.output_channels, stream);
+      return;
+    }
+    const std::size_t output_elements = rows * stride * weights.output_channels;
+    if (workspace.history_output.size() < output_elements)
+      workspace.history_output.Reset(output_elements);
     RunConvRaw(weights, joined, workspace.history_output.get(), rows,
                rows * stride);
     RequireHip(
@@ -915,16 +942,19 @@ struct SpeechDecoderHipRuntime::Impl {
       throw std::length_error("invalid Qwen3-TTS causal convolution length");
     }
     const std::size_t reduction = weights.input_channels * weights.kernel;
-    LaunchCausalConv1dIm2Col(input, workspace.columns.get(), input_length,
-                             weights.input_channels, output_length,
-                             weights.kernel, weights.dilation, stream);
+    const float* gemm_input = input;
+    if (weights.kernel != 1) {
+      LaunchCausalConv1dIm2Col(input, workspace.columns.get(), input_length,
+                               weights.input_channels, output_length,
+                               weights.kernel, weights.dilation, stream);
+      gemm_input = workspace.columns.get();
+    }
     if (weights.weight_f16.size() != 0) {
-      gemm.RunHalf(weights.weight_f16.get(), workspace.columns.get(), output,
-                   weights.bias, output_length, weights.output_channels,
-                   reduction, stream);
+      gemm.RunHalf(weights.weight_f16.get(), gemm_input, output, weights.bias,
+                   output_length, weights.output_channels, reduction, stream);
       return;
     }
-    gemm.Run(weights.weight, workspace.columns.get(), output, output_length,
+    gemm.Run(weights.weight, gemm_input, output, output_length,
              weights.output_channels, reduction, stream);
     LaunchAddBias(output, weights.bias, output_length, weights.output_channels,
                   stream);

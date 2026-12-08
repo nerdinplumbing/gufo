@@ -884,6 +884,12 @@ struct TalkerHipRuntime::Impl {
               ffn_bf16, batch, rows, columns, stream)) {
         return ffn_bf16;
       }
+      if (gate_matrix.format == TalkerQuantMode::kBf16 &&
+          LaunchBfloat16GemvSwiGlu(gate_matrix.bf16, up_matrix.bf16,
+                                   inputs_bfloat16, ffn_bf16, batch, rows,
+                                   columns, stream)) {
+        return ffn_bf16;
+      }
     }
     const std::array<DecodeGemvGroup, 2> gate_up{{
         {&gate_matrix, gate.get(), rows},

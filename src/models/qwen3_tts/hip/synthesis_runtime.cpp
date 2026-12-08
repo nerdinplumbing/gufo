@@ -90,10 +90,12 @@ struct SynthesisHipRuntime::Impl {
 
   [[nodiscard]] static std::unique_ptr<Impl> Create(
       const std::string& model_root, std::size_t maximum_context_tokens,
-      ModelVariant variant, std::string* error, SynthesisDevice device) {
+      ModelVariant variant, std::string* error, SynthesisDevice device,
+      TalkerQuantMode quant) {
     auto impl =
         std::unique_ptr<Impl>(new Impl(maximum_context_tokens, variant));
     impl->device_ = device;
+    impl->quant_ = quant;
     if (!impl->Initialize(model_root, error)) {
       return nullptr;
     }
@@ -272,8 +274,8 @@ private:
       talker_ = npu::TalkerNpuRuntime::Create(model_root,
                                               maximum_context_tokens_, error);
     } else {
-      talker_ =
-          TalkerHipRuntime::Create(model_root, maximum_context_tokens_, error);
+      talker_ = TalkerHipRuntime::Create(model_root, maximum_context_tokens_,
+                                         error, quant_);
     }
     if (talker_ == nullptr) {
       return false;
@@ -550,6 +552,7 @@ private:
   Tokenizer tokenizer_;
   SynthesisDevice device_{SynthesisDevice::kGpu};
   static constexpr std::size_t kMaxCachedBaseVoices = 8;
+  TalkerQuantMode quant_{TalkerQuantMode::kBf16};
   std::unique_ptr<TalkerBackend> talker_;
   std::unique_ptr<SpeechDecoderBackend> decoder_;
   std::unique_ptr<SpeechEncoderBackend> speech_encoder_;
@@ -559,9 +562,10 @@ private:
 
 std::unique_ptr<SynthesisHipRuntime> SynthesisHipRuntime::Create(
     const std::string& model_root, std::size_t maximum_context_tokens,
-    ModelVariant variant, std::string* error, SynthesisDevice device) {
-  auto impl =
-      Impl::Create(model_root, maximum_context_tokens, variant, error, device);
+    ModelVariant variant, std::string* error, SynthesisDevice device,
+    TalkerQuantMode quant) {
+  auto impl = Impl::Create(model_root, maximum_context_tokens, variant, error,
+                           device, quant);
   if (impl == nullptr) {
     return nullptr;
   }

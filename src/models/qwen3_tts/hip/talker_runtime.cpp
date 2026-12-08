@@ -265,14 +265,29 @@ DeviceNorm UploadNorm(const TensorStore& store, std::string_view name,
   return result;
 }
 
+struct DecodeMatrix {
+  const void* bf16{nullptr};
+  DeviceBuffer<std::int8_t> q8_qs;
+  DeviceBuffer<std::uint16_t> q8_scales;
+  DeviceBuffer<std::uint8_t> q4_qs;
+  DeviceBuffer<std::uint32_t> q4_scales_mins;
+  TalkerQuantMode format{TalkerQuantMode::kBf16};
+};
+
+struct DecodeGemvGroup {
+  const DecodeMatrix* matrix{nullptr};
+  float* output{nullptr};
+  std::size_t rows{0};
+};
+
 struct LayerWeights {
-  const void* q{nullptr};
-  const void* k{nullptr};
-  const void* v{nullptr};
-  const void* o{nullptr};
-  const void* gate{nullptr};
-  const void* up{nullptr};
-  const void* down{nullptr};
+  DecodeMatrix q;
+  DecodeMatrix k;
+  DecodeMatrix v;
+  DecodeMatrix o;
+  DecodeMatrix gate;
+  DecodeMatrix up;
+  DecodeMatrix down;
   DeviceNorm input_norm;
   DeviceNorm q_norm;
   DeviceNorm k_norm;
@@ -280,13 +295,13 @@ struct LayerWeights {
 };
 
 struct PredictorLayerWeights {
-  const void* q{nullptr};
-  const void* k{nullptr};
-  const void* v{nullptr};
-  const void* o{nullptr};
-  const void* gate{nullptr};
-  const void* up{nullptr};
-  const void* down{nullptr};
+  DecodeMatrix q;
+  DecodeMatrix k;
+  DecodeMatrix v;
+  DecodeMatrix o;
+  DecodeMatrix gate;
+  DecodeMatrix up;
+  DecodeMatrix down;
   DeviceNorm input_norm;
   DeviceNorm q_norm;
   DeviceNorm k_norm;
@@ -368,9 +383,10 @@ std::uint32_t SelectMainCode(
 }  // namespace
 
 struct TalkerHipRuntime::Impl {
-  Impl(LoadResult loaded, std::size_t token_capacity)
+  Impl(LoadResult loaded, std::size_t token_capacity, TalkerQuantMode quant)
       : model(std::move(loaded)),
         maximum_tokens(token_capacity),
+        quant_mode(quant),
         hidden(token_capacity * model.config.talker.hidden_size),
         normalized(token_capacity * model.config.talker.hidden_size),
         q(token_capacity * model.config.talker.hidden_size),
@@ -456,33 +472,86 @@ struct TalkerHipRuntime::Impl {
     }
   }
 
+  DecodeMatrix MakeDecodeMatrix(const TensorStore& store, std::string_view name,
+                                std::uint64_t rows, std::uint64_t columns,
+                                TalkerQuantMode target_format) {
+    DecodeMatrix matrix;
+    matrix.bf16 = ResolveMatrix(store, main_weights, name, rows, columns);
+    if (target_format == TalkerQuantMode::kBf16 ||
+        columns % kQuantGroupSize != 0) {
+      return matrix;
+    }
+    const std::size_t groups =
+        static_cast<std::size_t>(rows) *
+        (static_cast<std::size_t>(columns) / kQuantGroupSize);
+    if (target_format == TalkerQuantMode::kQ8_0) {
+      matrix.q8_qs.Reset(static_cast<std::size_t>(rows) * columns);
+      matrix.q8_scales.Reset(groups);
+      if (LaunchQuantizeBf16ToSplitQ8_0(matrix.bf16, matrix.q8_qs.get(),
+                                        matrix.q8_scales.get(), rows, columns,
+                                        stream)) {
+        matrix.format = TalkerQuantMode::kQ8_0;
+      } else {
+        matrix.q8_qs.Reset(0);
+        matrix.q8_scales.Reset(0);
+      }
+    } else if (target_format == TalkerQuantMode::kQ4_1) {
+      matrix.q4_qs.Reset(static_cast<std::size_t>(rows) * (columns / 2));
+      matrix.q4_scales_mins.Reset(groups);
+      if (LaunchQuantizeBf16ToSplitQ4_1(matrix.bf16, matrix.q4_qs.get(),
+                                        matrix.q4_scales_mins.get(), rows,
+                                        columns, stream)) {
+        matrix.format = TalkerQuantMode::kQ4_1;
+      } else {
+        matrix.q4_qs.Reset(0);
+        matrix.q4_scales_mins.Reset(0);
+      }
+    }
+    return matrix;
+  }
+
   void LoadWeights() {
     const TensorStore& store = *model.store;
     const auto& config = model.config.talker;
+    const TalkerQuantMode talker_layer_fmt =
+        quant_mode == TalkerQuantMode::kBf16   ? TalkerQuantMode::kBf16
+        : quant_mode == TalkerQuantMode::kQ4_1 ? TalkerQuantMode::kQ4_1
+                                               : TalkerQuantMode::kQ8_0;
+    const TalkerQuantMode codec_head_fmt = quant_mode == TalkerQuantMode::kBf16
+                                               ? TalkerQuantMode::kBf16
+                                               : TalkerQuantMode::kQ8_0;
+    const TalkerQuantMode predictor_fmt =
+        quant_mode == TalkerQuantMode::kBf16   ? TalkerQuantMode::kBf16
+        : quant_mode == TalkerQuantMode::kQ8_0 ? TalkerQuantMode::kQ8_0
+                                               : TalkerQuantMode::kQ4_1;
     layers.reserve(config.num_hidden_layers);
     for (std::size_t layer = 0; layer < config.num_hidden_layers; ++layer) {
       LayerWeights weights;
-      weights.q = ResolveMatrix(
-          store, main_weights, LayerName(layer, "self_attn.q_proj.weight"),
-          config.num_attention_heads * config.head_dim, config.hidden_size);
-      weights.k = ResolveMatrix(
-          store, main_weights, LayerName(layer, "self_attn.k_proj.weight"),
-          config.num_key_value_heads * config.head_dim, config.hidden_size);
-      weights.v = ResolveMatrix(
-          store, main_weights, LayerName(layer, "self_attn.v_proj.weight"),
-          config.num_key_value_heads * config.head_dim, config.hidden_size);
-      weights.o = ResolveMatrix(
-          store, main_weights, LayerName(layer, "self_attn.o_proj.weight"),
-          config.hidden_size, config.num_attention_heads * config.head_dim);
-      weights.gate = ResolveMatrix(
-          store, main_weights, LayerName(layer, "mlp.gate_proj.weight"),
-          config.intermediate_size, config.hidden_size);
-      weights.up = ResolveMatrix(store, main_weights,
-                                 LayerName(layer, "mlp.up_proj.weight"),
-                                 config.intermediate_size, config.hidden_size);
-      weights.down = ResolveMatrix(
-          store, main_weights, LayerName(layer, "mlp.down_proj.weight"),
-          config.hidden_size, config.intermediate_size);
+      weights.q =
+          MakeDecodeMatrix(store, LayerName(layer, "self_attn.q_proj.weight"),
+                           config.num_attention_heads * config.head_dim,
+                           config.hidden_size, talker_layer_fmt);
+      weights.k =
+          MakeDecodeMatrix(store, LayerName(layer, "self_attn.k_proj.weight"),
+                           config.num_key_value_heads * config.head_dim,
+                           config.hidden_size, talker_layer_fmt);
+      weights.v =
+          MakeDecodeMatrix(store, LayerName(layer, "self_attn.v_proj.weight"),
+                           config.num_key_value_heads * config.head_dim,
+                           config.hidden_size, talker_layer_fmt);
+      weights.o = MakeDecodeMatrix(
+          store, LayerName(layer, "self_attn.o_proj.weight"),
+          config.hidden_size, config.num_attention_heads * config.head_dim,
+          talker_layer_fmt);
+      weights.gate = MakeDecodeMatrix(
+          store, LayerName(layer, "mlp.gate_proj.weight"),
+          config.intermediate_size, config.hidden_size, talker_layer_fmt);
+      weights.up = MakeDecodeMatrix(
+          store, LayerName(layer, "mlp.up_proj.weight"),
+          config.intermediate_size, config.hidden_size, talker_layer_fmt);
+      weights.down = MakeDecodeMatrix(
+          store, LayerName(layer, "mlp.down_proj.weight"), config.hidden_size,
+          config.intermediate_size, talker_layer_fmt);
       weights.input_norm =
           UploadNorm(store, LayerName(layer, "input_layernorm.weight"),
                      config.hidden_size);
@@ -497,8 +566,9 @@ struct TalkerHipRuntime::Impl {
     }
     final_norm =
         UploadNorm(store, "talker.model.norm.weight", config.hidden_size);
-    codec_head = ResolveMatrix(store, main_weights, "talker.codec_head.weight",
-                               config.vocab_size, config.hidden_size);
+    codec_head =
+        MakeDecodeMatrix(store, "talker.codec_head.weight", config.vocab_size,
+                         config.hidden_size, codec_head_fmt);
     codec_embedding = ResolveMatrix(store, main_weights,
                                     "talker.model.codec_embedding.weight",
                                     config.vocab_size, config.hidden_size);
@@ -522,37 +592,31 @@ struct TalkerHipRuntime::Impl {
     predictor_layers.reserve(predictor.num_hidden_layers);
     for (std::size_t layer = 0; layer < predictor.num_hidden_layers; ++layer) {
       PredictorLayerWeights weights;
-      weights.q =
-          ResolveMatrix(store, main_weights,
-                        PredictorLayerName(layer, "self_attn.q_proj.weight"),
-                        predictor.num_attention_heads * predictor.head_dim,
-                        predictor.hidden_size);
-      weights.k =
-          ResolveMatrix(store, main_weights,
-                        PredictorLayerName(layer, "self_attn.k_proj.weight"),
-                        predictor.num_key_value_heads * predictor.head_dim,
-                        predictor.hidden_size);
-      weights.v =
-          ResolveMatrix(store, main_weights,
-                        PredictorLayerName(layer, "self_attn.v_proj.weight"),
-                        predictor.num_key_value_heads * predictor.head_dim,
-                        predictor.hidden_size);
-      weights.o =
-          ResolveMatrix(store, main_weights,
-                        PredictorLayerName(layer, "self_attn.o_proj.weight"),
-                        predictor.hidden_size,
-                        predictor.num_attention_heads * predictor.head_dim);
-      weights.gate =
-          ResolveMatrix(store, main_weights,
-                        PredictorLayerName(layer, "mlp.gate_proj.weight"),
-                        predictor.intermediate_size, predictor.hidden_size);
-      weights.up = ResolveMatrix(
-          store, main_weights, PredictorLayerName(layer, "mlp.up_proj.weight"),
-          predictor.intermediate_size, predictor.hidden_size);
-      weights.down =
-          ResolveMatrix(store, main_weights,
-                        PredictorLayerName(layer, "mlp.down_proj.weight"),
-                        predictor.hidden_size, predictor.intermediate_size);
+      weights.q = MakeDecodeMatrix(
+          store, PredictorLayerName(layer, "self_attn.q_proj.weight"),
+          predictor.num_attention_heads * predictor.head_dim,
+          predictor.hidden_size, predictor_fmt);
+      weights.k = MakeDecodeMatrix(
+          store, PredictorLayerName(layer, "self_attn.k_proj.weight"),
+          predictor.num_key_value_heads * predictor.head_dim,
+          predictor.hidden_size, predictor_fmt);
+      weights.v = MakeDecodeMatrix(
+          store, PredictorLayerName(layer, "self_attn.v_proj.weight"),
+          predictor.num_key_value_heads * predictor.head_dim,
+          predictor.hidden_size, predictor_fmt);
+      weights.o = MakeDecodeMatrix(
+          store, PredictorLayerName(layer, "self_attn.o_proj.weight"),
+          predictor.hidden_size,
+          predictor.num_attention_heads * predictor.head_dim, predictor_fmt);
+      weights.gate = MakeDecodeMatrix(
+          store, PredictorLayerName(layer, "mlp.gate_proj.weight"),
+          predictor.intermediate_size, predictor.hidden_size, predictor_fmt);
+      weights.up = MakeDecodeMatrix(
+          store, PredictorLayerName(layer, "mlp.up_proj.weight"),
+          predictor.intermediate_size, predictor.hidden_size, predictor_fmt);
+      weights.down = MakeDecodeMatrix(
+          store, PredictorLayerName(layer, "mlp.down_proj.weight"),
+          predictor.hidden_size, predictor.intermediate_size, predictor_fmt);
       weights.input_norm =
           UploadNorm(store, PredictorLayerName(layer, "input_layernorm.weight"),
                      predictor.hidden_size);
@@ -587,10 +651,15 @@ struct TalkerHipRuntime::Impl {
                         "talker.code_predictor.model.codec_embedding." +
                             std::to_string(group) + ".weight",
                         predictor.vocab_size, config.hidden_size));
-      predictor_heads.push_back(ResolveMatrix(
-          store, main_weights,
+      predictor_heads.push_back(MakeDecodeMatrix(
+          store,
           "talker.code_predictor.lm_head." + std::to_string(group) + ".weight",
-          predictor.vocab_size, predictor.hidden_size));
+          predictor.vocab_size, predictor.hidden_size, predictor_fmt));
+    }
+    if (quant_mode != TalkerQuantMode::kBf16) {
+      RequireHip(hipStreamSynchronize(stream),
+                 "hipStreamSynchronize weight quantization");
+      RequireHip(hipGetLastError(), "Qwen3-TTS GPU weight quantization");
     }
     std::vector<const void*> embedding_tables;
     embedding_tables.reserve(model.config.talker.num_code_groups);
@@ -721,6 +790,75 @@ struct TalkerHipRuntime::Impl {
     for (const Bfloat16GemvGroup& group : groups) {
       Gemm(group.weights_bfloat16, inputs_bfloat16, group.output, batch,
            group.rows, columns);
+    }
+  }
+
+  void DecodeGemm(const DecodeMatrix& matrix, const void* inputs_bfloat16,
+                  float* output, std::size_t batch, std::size_t rows,
+                  std::size_t columns) {
+    if (matrix.format == TalkerQuantMode::kQ8_0 &&
+        LaunchSplitQ8_0Gemv(matrix.q8_qs.get(), matrix.q8_scales.get(),
+                            inputs_bfloat16, output, batch, rows, columns,
+                            stream)) {
+      return;
+    }
+    if (matrix.format == TalkerQuantMode::kQ4_1 &&
+        LaunchSplitQ4_1Gemv(matrix.q4_qs.get(), matrix.q4_scales_mins.get(),
+                            inputs_bfloat16, output, batch, rows, columns,
+                            stream)) {
+      return;
+    }
+    Gemm(matrix.bf16, inputs_bfloat16, output, batch, rows, columns);
+  }
+
+  void DecodeGemmGrouped(std::span<const DecodeGemvGroup> groups,
+                         const void* inputs_bfloat16, std::size_t batch,
+                         std::size_t columns) {
+    if (groups.size() >= 2 && groups.size() <= kBfloat16GemvMaxGroups) {
+      const TalkerQuantMode fmt = groups.front().matrix->format;
+      const bool uniform = std::all_of(
+          groups.begin(), groups.end(),
+          [fmt](const DecodeGemvGroup& g) { return g.matrix->format == fmt; });
+      if (uniform && fmt == TalkerQuantMode::kQ8_0) {
+        std::array<SplitQ8_0GemvGroup, kBfloat16GemvMaxGroups> q8_groups{};
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+          q8_groups[i] = {groups[i].matrix->q8_qs.get(),
+                          groups[i].matrix->q8_scales.get(), groups[i].output,
+                          groups[i].rows};
+        }
+        if (LaunchSplitQ8_0GemvGrouped(q8_groups.data(), groups.size(),
+                                       inputs_bfloat16, batch, columns,
+                                       stream)) {
+          return;
+        }
+      } else if (uniform && fmt == TalkerQuantMode::kQ4_1) {
+        std::array<SplitQ4_1GemvGroup, kBfloat16GemvMaxGroups> q4_groups{};
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+          q4_groups[i] = {groups[i].matrix->q4_qs.get(),
+                          groups[i].matrix->q4_scales_mins.get(),
+                          groups[i].output, groups[i].rows};
+        }
+        if (LaunchSplitQ4_1GemvGrouped(q4_groups.data(), groups.size(),
+                                       inputs_bfloat16, batch, columns,
+                                       stream)) {
+          return;
+        }
+      } else if (uniform && fmt == TalkerQuantMode::kBf16) {
+        std::array<Bfloat16GemvGroup, kBfloat16GemvMaxGroups> bf16_groups{};
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+          bf16_groups[i] = {groups[i].matrix->bf16, groups[i].output,
+                            groups[i].rows};
+        }
+        if (LaunchBfloat16GemvGrouped(bf16_groups.data(), groups.size(),
+                                      inputs_bfloat16, batch, columns,
+                                      stream)) {
+          return;
+        }
+      }
+    }
+    for (const DecodeGemvGroup& group : groups) {
+      DecodeGemm(*group.matrix, inputs_bfloat16, group.output, batch,
+                 group.rows, columns);
     }
   }
 
@@ -902,6 +1040,23 @@ struct TalkerHipRuntime::Impl {
            ((columns * sizeof(std::uint16_t)) % sizeof(uint2) == 0);
   }
 
+  static bool IsDecodeMatrixAligned(const DecodeMatrix& m,
+                                    std::size_t columns) {
+    if (m.format == TalkerQuantMode::kQ8_0) {
+      return m.q8_qs.get() != nullptr && m.q8_scales.get() != nullptr &&
+             columns % kQuantGroupSize == 0 &&
+             (reinterpret_cast<std::uintptr_t>(m.q8_qs.get()) % sizeof(uint4) ==
+              0);
+    }
+    if (m.format == TalkerQuantMode::kQ4_1) {
+      return m.q4_qs.get() != nullptr && m.q4_scales_mins.get() != nullptr &&
+             columns % kQuantGroupSize == 0 &&
+             (reinterpret_cast<std::uintptr_t>(m.q4_qs.get()) % sizeof(uint4) ==
+              0);
+    }
+    return IsGemvAligned(m.bf16, columns);
+  }
+
   [[nodiscard]] bool CanCapturePredictorGraph() const {
     const auto& talker = model.config.talker;
     const auto& predictor = model.config.code_predictor;
@@ -913,19 +1068,19 @@ struct TalkerHipRuntime::Impl {
       return false;
     }
     for (const PredictorLayerWeights& w : predictor_layers) {
-      if (!IsGemvAligned(w.q, predictor.hidden_size) ||
-          !IsGemvAligned(w.k, predictor.hidden_size) ||
-          !IsGemvAligned(w.v, predictor.hidden_size) ||
-          !IsGemvAligned(w.o,
-                         predictor.num_attention_heads * predictor.head_dim) ||
-          !IsGemvAligned(w.gate, predictor.hidden_size) ||
-          !IsGemvAligned(w.up, predictor.hidden_size) ||
-          !IsGemvAligned(w.down, predictor.intermediate_size)) {
+      if (!IsDecodeMatrixAligned(w.q, predictor.hidden_size) ||
+          !IsDecodeMatrixAligned(w.k, predictor.hidden_size) ||
+          !IsDecodeMatrixAligned(w.v, predictor.hidden_size) ||
+          !IsDecodeMatrixAligned(
+              w.o, predictor.num_attention_heads * predictor.head_dim) ||
+          !IsDecodeMatrixAligned(w.gate, predictor.hidden_size) ||
+          !IsDecodeMatrixAligned(w.up, predictor.hidden_size) ||
+          !IsDecodeMatrixAligned(w.down, predictor.intermediate_size)) {
         return false;
       }
     }
-    for (const void* head : predictor_heads) {
-      if (!IsGemvAligned(head, predictor.hidden_size)) {
+    for (const DecodeMatrix& head : predictor_heads) {
+      if (!IsDecodeMatrixAligned(head, predictor.hidden_size)) {
         return false;
       }
     }
@@ -935,17 +1090,18 @@ struct TalkerHipRuntime::Impl {
   [[nodiscard]] bool CanCaptureTalkerGraph() const {
     const auto& config = model.config.talker;
     if (config.head_dim > 128 || config.head_dim % 2 != 0 ||
-        !IsGemvAligned(codec_head, config.hidden_size)) {
+        !IsDecodeMatrixAligned(codec_head, config.hidden_size)) {
       return false;
     }
     for (const LayerWeights& w : layers) {
-      if (!IsGemvAligned(w.q, config.hidden_size) ||
-          !IsGemvAligned(w.k, config.hidden_size) ||
-          !IsGemvAligned(w.v, config.hidden_size) ||
-          !IsGemvAligned(w.o, config.num_attention_heads * config.head_dim) ||
-          !IsGemvAligned(w.gate, config.hidden_size) ||
-          !IsGemvAligned(w.up, config.hidden_size) ||
-          !IsGemvAligned(w.down, config.intermediate_size)) {
+      if (!IsDecodeMatrixAligned(w.q, config.hidden_size) ||
+          !IsDecodeMatrixAligned(w.k, config.hidden_size) ||
+          !IsDecodeMatrixAligned(w.v, config.hidden_size) ||
+          !IsDecodeMatrixAligned(
+              w.o, config.num_attention_heads * config.head_dim) ||
+          !IsDecodeMatrixAligned(w.gate, config.hidden_size) ||
+          !IsDecodeMatrixAligned(w.up, config.hidden_size) ||
+          !IsDecodeMatrixAligned(w.down, config.intermediate_size)) {
         return false;
       }
     }
@@ -963,12 +1119,13 @@ struct TalkerHipRuntime::Impl {
                       config.hidden_size, config.rms_norm_eps);
     for (std::size_t layer = 0; layer < predictor_layers.size(); ++layer) {
       const PredictorLayerWeights& weights = predictor_layers[layer];
-      const std::array<Bfloat16GemvGroup, 3> qkv{{
-          {weights.q, q.get(), config.num_attention_heads * config.head_dim},
-          {weights.k, k.get(), config.num_key_value_heads * config.head_dim},
-          {weights.v, v.get(), config.num_key_value_heads * config.head_dim},
+      const std::array<DecodeGemvGroup, 3> qkv{{
+          {&weights.q, q.get(), config.num_attention_heads * config.head_dim},
+          {&weights.k, k.get(), config.num_key_value_heads * config.head_dim},
+          {&weights.v, v.get(), config.num_key_value_heads * config.head_dim},
       }};
-      GemmGrouped(qkv, bfloat16_scratch.get(), tokens, config.hidden_size);
+      DecodeGemmGrouped(qkv, bfloat16_scratch.get(), tokens,
+                        config.hidden_size);
       const bool cached = NormalizeRotateQkv(
           q.get(), k.get(), v.get(), weights.q_norm.values.get(),
           weights.k_norm.values.get(), tokens, config.num_attention_heads,
@@ -980,20 +1137,23 @@ struct TalkerHipRuntime::Impl {
           predictor_value_cache.get(), bfloat16_scratch.get(), layer,
           start_position, tokens, context, config.num_attention_heads,
           config.num_key_value_heads, config.head_dim, stream, cached);
-      Gemm(weights.o, bfloat16_scratch.get(), attention_output.get(), tokens,
-           config.hidden_size, config.num_attention_heads * config.head_dim);
+      DecodeGemm(weights.o, bfloat16_scratch.get(), attention_output.get(),
+                 tokens, config.hidden_size,
+                 config.num_attention_heads * config.head_dim);
       ResidualAddNormToBfloat16(attention_output.get(),
                                 weights.post_norm.values.get(), tokens,
                                 config.hidden_size, config.rms_norm_eps);
-      const std::array<Bfloat16GemvGroup, 2> gate_up{{
-          {weights.gate, gate.get(), config.intermediate_size},
-          {weights.up, up.get(), config.intermediate_size},
+      const std::array<DecodeGemvGroup, 2> gate_up{{
+          {&weights.gate, gate.get(), config.intermediate_size},
+          {&weights.up, up.get(), config.intermediate_size},
       }};
-      GemmGrouped(gate_up, bfloat16_scratch.get(), tokens, config.hidden_size);
+      DecodeGemmGrouped(gate_up, bfloat16_scratch.get(), tokens,
+                        config.hidden_size);
       LaunchBfloat16SwiGlu(gate.get(), up.get(), nullptr,
                            bfloat16_scratch.get(), ffn_elements, stream);
-      Gemm(weights.down, bfloat16_scratch.get(), feed_forward_output.get(),
-           tokens, config.hidden_size, config.intermediate_size);
+      DecodeGemm(weights.down, bfloat16_scratch.get(),
+                 feed_forward_output.get(), tokens, config.hidden_size,
+                 config.intermediate_size);
       // The next layer opens with an RMSNorm, so the trailing residual folds
       // into it; the last layer folds into the predictor's final norm.
       ResidualAddNormToBfloat16(
@@ -1006,8 +1166,8 @@ struct TalkerHipRuntime::Impl {
 
     const auto* last_hidden_bfloat16 =
         bfloat16_scratch.get() + ((tokens - 1) * config.hidden_size);
-    Gemm(predictor_heads[head_index], last_hidden_bfloat16, logits.get(), 1,
-         config.vocab_size, config.hidden_size);
+    DecodeGemm(predictor_heads[head_index], last_hidden_bfloat16, logits.get(),
+               1, config.vocab_size, config.hidden_size);
     if (round_logits) {
       LaunchRoundBfloat16InPlace(logits.get(), config.vocab_size, stream);
     }
@@ -1181,12 +1341,13 @@ struct TalkerHipRuntime::Impl {
                       tokens, config.hidden_size, config.rms_norm_eps);
     for (std::size_t layer = 0; layer < layers.size(); ++layer) {
       const LayerWeights& weights = layers[layer];
-      const std::array<Bfloat16GemvGroup, 3> qkv{{
-          {weights.q, q.get(), config.num_attention_heads * config.head_dim},
-          {weights.k, k.get(), config.num_key_value_heads * config.head_dim},
-          {weights.v, v.get(), config.num_key_value_heads * config.head_dim},
+      const std::array<DecodeGemvGroup, 3> qkv{{
+          {&weights.q, q.get(), config.num_attention_heads * config.head_dim},
+          {&weights.k, k.get(), config.num_key_value_heads * config.head_dim},
+          {&weights.v, v.get(), config.num_key_value_heads * config.head_dim},
       }};
-      GemmGrouped(qkv, bfloat16_scratch.get(), tokens, config.hidden_size);
+      DecodeGemmGrouped(qkv, bfloat16_scratch.get(), tokens,
+                        config.hidden_size);
       const bool cached = LaunchBfloat16QkNormRoPEIndirectPos(
           q.get(), k.get(), v.get(), weights.q_norm.values.get(),
           weights.k_norm.values.get(), config.num_attention_heads,
@@ -1199,20 +1360,25 @@ struct TalkerHipRuntime::Impl {
           bfloat16_scratch.get(), layer, talker_decode_position.get(),
           shared_capacity, maximum_tokens, config.num_attention_heads,
           config.num_key_value_heads, config.head_dim, stream, cached);
-      Gemm(weights.o, bfloat16_scratch.get(), attention_output.get(), tokens,
-           config.hidden_size, config.num_attention_heads * config.head_dim);
+      DecodeGemm(weights.o, bfloat16_scratch.get(), attention_output.get(),
+                 tokens, config.hidden_size,
+                 config.num_attention_heads * config.head_dim);
       ResidualAddNormToBfloat16(attention_output.get(),
                                 weights.post_norm.values.get(), tokens,
                                 config.hidden_size, config.rms_norm_eps);
-      const std::array<Bfloat16GemvGroup, 2> gate_up{{
-          {weights.gate, gate.get(), config.intermediate_size},
-          {weights.up, up.get(), config.intermediate_size},
+      const std::array<DecodeGemvGroup, 2> gate_up{{
+          {&weights.gate, gate.get(), config.intermediate_size},
+          {&weights.up, up.get(), config.intermediate_size},
       }};
-      GemmGrouped(gate_up, bfloat16_scratch.get(), tokens, config.hidden_size);
+      DecodeGemmGrouped(gate_up, bfloat16_scratch.get(), tokens,
+                        config.hidden_size);
       LaunchBfloat16SwiGlu(gate.get(), up.get(), nullptr,
                            bfloat16_scratch.get(), ffn_elements, stream);
-      Gemm(weights.down, bfloat16_scratch.get(), feed_forward_output.get(),
-           tokens, config.hidden_size, config.intermediate_size);
+      DecodeGemm(weights.down, bfloat16_scratch.get(),
+                 feed_forward_output.get(), tokens, config.hidden_size,
+                 config.intermediate_size);
+      // The next layer opens with an RMSNorm, so the trailing residual folds
+      // into it; the last layer folds into the talker's final norm.
       ResidualAddNormToBfloat16(
           feed_forward_output.get(),
           layer + 1 < layers.size() ? layers[layer + 1].input_norm.values.get()
@@ -1220,8 +1386,8 @@ struct TalkerHipRuntime::Impl {
           tokens, config.hidden_size, config.rms_norm_eps);
     }
 
-    Gemm(codec_head, bfloat16_scratch.get(), logits.get(), 1, config.vocab_size,
-         config.hidden_size);
+    DecodeGemm(codec_head, bfloat16_scratch.get(), logits.get(), 1,
+               config.vocab_size, config.hidden_size);
     LaunchRoundBfloat16InPlace(logits.get(), config.vocab_size, stream);
     LaunchBfloat16ToFloat(bfloat16_scratch.get(), attention_output.get(),
                           config.hidden_size, stream);
@@ -1273,12 +1439,15 @@ struct TalkerHipRuntime::Impl {
                         tokens, config.hidden_size, config.rms_norm_eps);
       for (std::size_t layer = 0; layer < layers.size(); ++layer) {
         const LayerWeights& weights = layers[layer];
-        const std::array<Bfloat16GemvGroup, 3> qkv{{
-            {weights.q, q.get(), config.num_attention_heads * config.head_dim},
-            {weights.k, k.get(), config.num_key_value_heads * config.head_dim},
-            {weights.v, v.get(), config.num_key_value_heads * config.head_dim},
+        const std::array<DecodeGemvGroup, 3> qkv{{
+            {&weights.q, q.get(), config.num_attention_heads * config.head_dim},
+            {&weights.k, k.get(),
+             config.num_key_value_heads * config.head_dim},
+            {&weights.v, v.get(),
+             config.num_key_value_heads * config.head_dim},
         }};
-        GemmGrouped(qkv, bfloat16_scratch.get(), tokens, config.hidden_size);
+        DecodeGemmGrouped(qkv, bfloat16_scratch.get(), tokens,
+                          config.hidden_size);
         const bool cached = NormalizeRotateQkv(
             q.get(), k.get(), v.get(), weights.q_norm.values.get(),
             weights.k_norm.values.get(), tokens, config.num_attention_heads,
@@ -1291,21 +1460,23 @@ struct TalkerHipRuntime::Impl {
             bfloat16_scratch.get(), layer, talker_cache_tokens, tokens,
             maximum_tokens, config.num_attention_heads,
             config.num_key_value_heads, config.head_dim, stream, cached);
-        Gemm(weights.o, bfloat16_scratch.get(), attention_output.get(), tokens,
-             config.hidden_size, config.num_attention_heads * config.head_dim);
+        DecodeGemm(weights.o, bfloat16_scratch.get(), attention_output.get(),
+                   tokens, config.hidden_size,
+                   config.num_attention_heads * config.head_dim);
         ResidualAddNormToBfloat16(attention_output.get(),
                                   weights.post_norm.values.get(), tokens,
                                   config.hidden_size, config.rms_norm_eps);
-        const std::array<Bfloat16GemvGroup, 2> gate_up{{
-            {weights.gate, gate.get(), config.intermediate_size},
-            {weights.up, up.get(), config.intermediate_size},
+        const std::array<DecodeGemvGroup, 2> gate_up{{
+            {&weights.gate, gate.get(), config.intermediate_size},
+            {&weights.up, up.get(), config.intermediate_size},
         }};
-        GemmGrouped(gate_up, bfloat16_scratch.get(), tokens,
-                    config.hidden_size);
+        DecodeGemmGrouped(gate_up, bfloat16_scratch.get(), tokens,
+                          config.hidden_size);
         LaunchBfloat16SwiGlu(gate.get(), up.get(), nullptr,
                              bfloat16_scratch.get(), ffn_elements, stream);
-        Gemm(weights.down, bfloat16_scratch.get(), feed_forward_output.get(),
-             tokens, config.hidden_size, config.intermediate_size);
+        DecodeGemm(weights.down, bfloat16_scratch.get(),
+                   feed_forward_output.get(), tokens, config.hidden_size,
+                   config.intermediate_size);
         // The next layer opens with an RMSNorm, so the trailing residual folds
         // into it; the last layer folds into the talker's final norm.
         ResidualAddNormToBfloat16(
@@ -1316,8 +1487,8 @@ struct TalkerHipRuntime::Impl {
             tokens, config.hidden_size, config.rms_norm_eps);
       }
 
-      Gemm(codec_head, bfloat16_scratch.get(), logits.get(), 1,
-           config.vocab_size, config.hidden_size);
+      DecodeGemm(codec_head, bfloat16_scratch.get(), logits.get(), 1,
+                 config.vocab_size, config.hidden_size);
       LaunchRoundBfloat16InPlace(logits.get(), config.vocab_size, stream);
       LaunchBfloat16ToFloat(bfloat16_scratch.get(), attention_output.get(),
                             config.hidden_size, stream);
@@ -1613,6 +1784,7 @@ struct TalkerHipRuntime::Impl {
 
   LoadResult model;
   std::size_t maximum_tokens;
+  TalkerQuantMode quant_mode{TalkerQuantMode::kBf16};
   std::size_t talker_cache_tokens{0};
   std::vector<float> cached_prompt_embeddings;
   std::size_t cached_kv_tokens{0};
@@ -1629,7 +1801,7 @@ struct TalkerHipRuntime::Impl {
   std::vector<PredictorLayerWeights> predictor_layers;
   DeviceNorm final_norm;
   DeviceNorm predictor_norm;
-  const void* codec_head{nullptr};
+  DecodeMatrix codec_head;
   const void* codec_embedding{nullptr};
   const void* text_embedding{nullptr};
   const void* text_projection_fc1{nullptr};
@@ -1639,7 +1811,7 @@ struct TalkerHipRuntime::Impl {
   const void* predictor_projection{nullptr};
   const void* predictor_projection_bias{nullptr};
   std::vector<const void*> predictor_embeddings;
-  std::vector<const void*> predictor_heads;
+  std::vector<DecodeMatrix> predictor_heads;
   DeviceBuffer<hip_bfloat16> projected_codec_embedding;
   std::vector<DeviceBuffer<hip_bfloat16>> projected_predictor_embeddings;
   hipStream_t stream{nullptr};
@@ -1693,7 +1865,7 @@ TalkerHipRuntime::~TalkerHipRuntime() = default;
 
 std::unique_ptr<TalkerHipRuntime> TalkerHipRuntime::Create(
     const std::string& model_root, std::size_t maximum_tokens,
-    std::string* error) {
+    std::string* error, TalkerQuantMode quant) {
   if (maximum_tokens == 0) {
     SetError(error, "Qwen3-TTS maximum token count must be positive");
     return nullptr;
@@ -1704,7 +1876,7 @@ std::unique_ptr<TalkerHipRuntime> TalkerHipRuntime::Create(
       SetError(error, std::move(model.error));
       return nullptr;
     }
-    auto impl = std::make_unique<Impl>(std::move(model), maximum_tokens);
+    auto impl = std::make_unique<Impl>(std::move(model), maximum_tokens, quant);
     return std::unique_ptr<TalkerHipRuntime>(
         new TalkerHipRuntime(std::move(impl)));
   } catch (const std::exception& exception) {
@@ -1824,15 +1996,15 @@ bool TalkerHipRuntime::PrefillInternal(std::span<const float> input_embeddings,
         suffix_tokens, config.hidden_size, config.rms_norm_eps);
     for (std::size_t layer = 0; layer < impl_->layers.size(); ++layer) {
       const LayerWeights& weights = impl_->layers[layer];
-      impl_->PrefillGemm(weights.q, impl_->bfloat16_scratch.get(),
+      impl_->PrefillGemm(weights.q.bf16, impl_->bfloat16_scratch.get(),
                          impl_->q.get(), suffix_tokens,
                          config.num_attention_heads * config.head_dim,
                          config.hidden_size);
-      impl_->PrefillGemm(weights.k, impl_->bfloat16_scratch.get(),
+      impl_->PrefillGemm(weights.k.bf16, impl_->bfloat16_scratch.get(),
                          impl_->k.get(), suffix_tokens,
                          config.num_key_value_heads * config.head_dim,
                          config.hidden_size);
-      impl_->PrefillGemm(weights.v, impl_->bfloat16_scratch.get(),
+      impl_->PrefillGemm(weights.v.bf16, impl_->bfloat16_scratch.get(),
                          impl_->v.get(), suffix_tokens,
                          config.num_key_value_heads * config.head_dim,
                          config.hidden_size);
@@ -1849,23 +2021,23 @@ bool TalkerHipRuntime::PrefillInternal(std::span<const float> input_embeddings,
           impl_->bfloat16_scratch.get(), layer, prefix_tokens, suffix_tokens,
           impl_->maximum_tokens, config.num_attention_heads,
           config.num_key_value_heads, config.head_dim, impl_->stream, cached);
-      impl_->PrefillGemm(weights.o, impl_->bfloat16_scratch.get(),
+      impl_->PrefillGemm(weights.o.bf16, impl_->bfloat16_scratch.get(),
                          impl_->attention_output.get(), suffix_tokens,
                          config.hidden_size,
                          config.num_attention_heads * config.head_dim);
       impl_->ResidualAddNormToBfloat16(
           impl_->attention_output.get(), weights.post_norm.values.get(),
           suffix_tokens, config.hidden_size, config.rms_norm_eps);
-      impl_->PrefillGemm(weights.gate, impl_->bfloat16_scratch.get(),
+      impl_->PrefillGemm(weights.gate.bf16, impl_->bfloat16_scratch.get(),
                          impl_->gate.get(), suffix_tokens,
                          config.intermediate_size, config.hidden_size);
-      impl_->PrefillGemm(weights.up, impl_->bfloat16_scratch.get(),
+      impl_->PrefillGemm(weights.up.bf16, impl_->bfloat16_scratch.get(),
                          impl_->up.get(), suffix_tokens,
                          config.intermediate_size, config.hidden_size);
       LaunchBfloat16SwiGlu(impl_->gate.get(), impl_->up.get(), nullptr,
                            impl_->bfloat16_scratch.get(), ffn_elements,
                            impl_->stream);
-      impl_->PrefillGemm(weights.down, impl_->bfloat16_scratch.get(),
+      impl_->PrefillGemm(weights.down.bf16, impl_->bfloat16_scratch.get(),
                          impl_->feed_forward_output.get(), suffix_tokens,
                          config.hidden_size, config.intermediate_size);
       // The next layer opens with an RMSNorm, so the trailing residual folds
@@ -1890,8 +2062,9 @@ bool TalkerHipRuntime::PrefillInternal(std::span<const float> input_embeddings,
     const auto* last_hidden_bfloat16 =
         impl_->bfloat16_scratch.get() +
         ((suffix_tokens - 1) * config.hidden_size);
-    impl_->Gemm(impl_->codec_head, last_hidden_bfloat16, impl_->logits.get(), 1,
-                config.vocab_size, config.hidden_size);
+    impl_->DecodeGemm(impl_->codec_head, last_hidden_bfloat16,
+                      impl_->logits.get(), 1, config.vocab_size,
+                      config.hidden_size);
     LaunchRoundBfloat16InPlace(impl_->logits.get(), config.vocab_size,
                                impl_->stream);
 
@@ -2531,7 +2704,8 @@ TalkerHipRuntime::~TalkerHipRuntime() = default;
 
 std::unique_ptr<TalkerHipRuntime> TalkerHipRuntime::Create(const std::string&,
                                                            std::size_t,
-                                                           std::string* error) {
+                                                           std::string* error,
+                                                           TalkerQuantMode) {
   if (error != nullptr) {
     *error = "Qwen3-TTS HIP support is not enabled";
   }

@@ -1466,10 +1466,8 @@ struct TalkerHipRuntime::Impl {
         const LayerWeights& weights = layers[layer];
         const std::array<DecodeGemvGroup, 3> qkv{{
             {&weights.q, q.get(), config.num_attention_heads * config.head_dim},
-            {&weights.k, k.get(),
-             config.num_key_value_heads * config.head_dim},
-            {&weights.v, v.get(),
-             config.num_key_value_heads * config.head_dim},
+            {&weights.k, k.get(), config.num_key_value_heads * config.head_dim},
+            {&weights.v, v.get(), config.num_key_value_heads * config.head_dim},
         }};
         DecodeGemmGrouped(qkv, bfloat16_scratch.get(), tokens,
                           config.hidden_size);

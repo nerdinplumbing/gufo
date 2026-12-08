@@ -288,12 +288,41 @@ __global__ void SnakeBetaKernel(const float* input, const float* alpha,
   }
 }
 
+__global__ void PrepareSnakeBetaParamsKernel(const float* alpha,
+                                             const float* beta,
+                                             float* alpha_exp,
+                                             float* beta_denom,
+                                             std::size_t channels) {
+  const std::size_t channel =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (channel < channels) {
+    alpha_exp[channel] = expf(alpha[channel]);
+    beta_denom[channel] = expf(beta[channel]) + 1.0e-9F;
+  }
+}
+
+__global__ void SnakeBetaPrecomputedKernel(const float* input,
+                                           const float* alpha_exp,
+                                           const float* beta_denom,
+                                           float* output, std::size_t elements,
+                                           std::size_t columns) {
+  const std::size_t index =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index < elements) {
+    const std::size_t channel = index % columns;
+    const float x = input[index];
+    const float sine = sinf(x * alpha_exp[channel]);
+    output[index] = x + sine * sine / beta_denom[channel];
+  }
+}
+
 __global__ void CausalConv1dIm2ColKernel(const float* input, float* columns,
                                          std::size_t input_length,
                                          std::size_t input_channels,
                                          std::size_t output_length,
                                          std::size_t kernel,
-                                         std::size_t dilation) {
+                                         std::size_t dilation,
+                                         std::size_t output_offset) {
   const std::size_t reduction = input_channels * kernel;
   const std::size_t elements = output_length * reduction;
   const std::size_t index =
@@ -306,9 +335,10 @@ __global__ void CausalConv1dIm2ColKernel(const float* input, float* columns,
   const std::size_t channel = remaining % input_channels;
   const std::size_t output_time = remaining / input_channels;
   const std::size_t padding = (kernel - 1) * dilation;
-  const std::int64_t input_time = static_cast<std::int64_t>(output_time) -
-                                  static_cast<std::int64_t>(padding) +
-                                  static_cast<std::int64_t>(tap * dilation);
+  const std::int64_t input_time =
+      static_cast<std::int64_t>(output_time + output_offset) -
+      static_cast<std::int64_t>(padding) +
+      static_cast<std::int64_t>(tap * dilation);
   columns[index] =
       input_time < 0 || input_time >= static_cast<std::int64_t>(input_length)
           ? 0.0F
@@ -499,15 +529,35 @@ void LaunchSnakeBeta(const float* input, const float* alpha, const float* beta,
                      stream, input, alpha, beta, output, elements, columns);
 }
 
+void LaunchPrepareSnakeBetaParams(const float* alpha, const float* beta,
+                                  float* alpha_exp, float* beta_denom,
+                                  std::size_t channels, hipStream_t stream) {
+  hipLaunchKernelGGL(PrepareSnakeBetaParamsKernel, dim3(Blocks(channels)),
+                     dim3(kThreads), 0, stream, alpha, beta, alpha_exp,
+                     beta_denom, channels);
+}
+
+void LaunchSnakeBetaPrecomputed(const float* input, const float* alpha_exp,
+                                const float* beta_denom, float* output,
+                                std::size_t rows, std::size_t columns,
+                                hipStream_t stream) {
+  const std::size_t elements = rows * columns;
+  hipLaunchKernelGGL(SnakeBetaPrecomputedKernel, dim3(Blocks(elements)),
+                     dim3(kThreads), 0, stream, input, alpha_exp, beta_denom,
+                     output, elements, columns);
+}
+
 void LaunchCausalConv1dIm2Col(const float* input, float* columns,
                               std::size_t input_length,
                               std::size_t input_channels,
                               std::size_t output_length, std::size_t kernel,
-                              std::size_t dilation, hipStream_t stream) {
+                              std::size_t dilation, hipStream_t stream,
+                              std::size_t output_offset) {
   const std::size_t elements = output_length * input_channels * kernel;
   hipLaunchKernelGGL(CausalConv1dIm2ColKernel, dim3(Blocks(elements)),
                      dim3(kThreads), 0, stream, input, columns, input_length,
-                     input_channels, output_length, kernel, dilation);
+                     input_channels, output_length, kernel, dilation,
+                     output_offset);
 }
 
 void LaunchCausalDepthwiseConv1d(const float* input, const float* weight,

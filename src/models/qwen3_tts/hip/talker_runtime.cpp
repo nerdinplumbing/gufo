@@ -793,16 +793,23 @@ struct TalkerHipRuntime::Impl {
         ResidualAddNormToBfloat16(attention_output.get(),
                                   weights.post_norm.values.get(), tokens,
                                   config.hidden_size, config.rms_norm_eps);
-        const std::array<Bfloat16GemvGroup, 2> gate_up{{
-            {weights.gate, gate.get(), config.intermediate_size},
-            {weights.up, up.get(), config.intermediate_size},
-        }};
-        GemmGrouped(gate_up, bfloat16_scratch.get(), tokens,
-                    config.hidden_size);
-        LaunchBfloat16SwiGlu(gate.get(), up.get(), nullptr,
-                             bfloat16_scratch.get(), ffn_elements, stream);
-        Gemm(weights.down, bfloat16_scratch.get(), feed_forward_output.get(),
-             tokens, config.hidden_size, config.intermediate_size);
+        const auto* ffn_input = bfloat16_scratch.get();
+        if (LaunchBfloat16GemvSwiGlu(
+                weights.gate, weights.up, bfloat16_scratch.get(), gate.get(),
+                tokens, config.intermediate_size, config.hidden_size, stream)) {
+          ffn_input = reinterpret_cast<const hip_bfloat16*>(gate.get());
+        } else {
+          const std::array<Bfloat16GemvGroup, 2> gate_up{{
+              {weights.gate, gate.get(), config.intermediate_size},
+              {weights.up, up.get(), config.intermediate_size},
+          }};
+          GemmGrouped(gate_up, bfloat16_scratch.get(), tokens,
+                      config.hidden_size);
+          LaunchBfloat16SwiGlu(gate.get(), up.get(), nullptr,
+                               bfloat16_scratch.get(), ffn_elements, stream);
+        }
+        Gemm(weights.down, ffn_input, feed_forward_output.get(), tokens,
+             config.hidden_size, config.intermediate_size);
         // The next layer opens with an RMSNorm, so the trailing residual folds
         // into it; the last layer folds into the predictor's final norm.
         ResidualAddNormToBfloat16(
@@ -890,15 +897,23 @@ struct TalkerHipRuntime::Impl {
       ResidualAddNormToBfloat16(attention_output.get(),
                                 weights.post_norm.values.get(), tokens,
                                 config.hidden_size, config.rms_norm_eps);
-      const std::array<Bfloat16GemvGroup, 2> gate_up{{
-          {weights.gate, gate.get(), config.intermediate_size},
-          {weights.up, up.get(), config.intermediate_size},
-      }};
-      GemmGrouped(gate_up, bfloat16_scratch.get(), tokens, config.hidden_size);
-      LaunchBfloat16SwiGlu(gate.get(), up.get(), nullptr,
-                           bfloat16_scratch.get(), ffn_elements, stream);
-      Gemm(weights.down, bfloat16_scratch.get(), feed_forward_output.get(),
-           tokens, config.hidden_size, config.intermediate_size);
+      const auto* ffn_input = bfloat16_scratch.get();
+      if (LaunchBfloat16GemvSwiGlu(
+              weights.gate, weights.up, bfloat16_scratch.get(), gate.get(),
+              tokens, config.intermediate_size, config.hidden_size, stream)) {
+        ffn_input = reinterpret_cast<const hip_bfloat16*>(gate.get());
+      } else {
+        const std::array<Bfloat16GemvGroup, 2> gate_up{{
+            {weights.gate, gate.get(), config.intermediate_size},
+            {weights.up, up.get(), config.intermediate_size},
+        }};
+        GemmGrouped(gate_up, bfloat16_scratch.get(), tokens,
+                    config.hidden_size);
+        LaunchBfloat16SwiGlu(gate.get(), up.get(), nullptr,
+                             bfloat16_scratch.get(), ffn_elements, stream);
+      }
+      Gemm(weights.down, ffn_input, feed_forward_output.get(), tokens,
+           config.hidden_size, config.intermediate_size);
       // The next layer opens with an RMSNorm, so the trailing residual folds
       // into it; the last layer folds into the talker's final norm.
       ResidualAddNormToBfloat16(

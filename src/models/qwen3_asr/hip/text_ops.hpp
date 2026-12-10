@@ -21,6 +21,15 @@ struct TextSlotAttentionArgs {
   std::uint32_t slots{0U};
 };
 
+/// Per-slot BF16 KV cache metadata for quantized decode kernels.
+struct TextSlotAttentionBf16Args {
+  void* key_caches[kTextMaxBatchSlots]{};
+  void* value_caches[kTextMaxBatchSlots]{};
+  std::uint32_t positions[kTextMaxBatchSlots]{};
+  std::uint32_t capacities[kTextMaxBatchSlots]{};
+  std::uint32_t slots{0U};
+};
+
 /// Reproduces the Qwen3 BF16 q/k RMSNorm, RoPE, value rounding, and optional
 /// float32 KV-cache write in one dispatch.
 [[nodiscard]] bool LaunchTextQkNormRoPE(
@@ -48,6 +57,31 @@ struct TextSlotAttentionArgs {
     const float* key_weight, std::uint32_t num_heads,
     std::uint32_t num_key_value_heads, std::uint32_t head_dim, float rope_theta,
     float epsilon, const TextSlotAttentionArgs& slot_args,
+    std::uint32_t layer_index, hipStream_t stream);
+
+/// Lossless BF16 KV-cache variants of QK-norm + RoPE used by quantized decode
+/// modes (keys and values are already BF16-rounded before cache insertion).
+[[nodiscard]] bool LaunchTextQkNormRoPEBf16Kv(
+    float* query, float* key, float* value, const float* query_weight,
+    const float* key_weight, std::size_t batch_size, std::uint32_t num_heads,
+    std::uint32_t num_key_value_heads, std::uint32_t head_dim,
+    std::uint32_t start_position, float rope_theta, float epsilon,
+    void* key_cache_bfloat16, void* value_cache_bfloat16,
+    std::uint32_t layer_index, std::uint32_t max_context, hipStream_t stream);
+
+[[nodiscard]] bool LaunchTextQkNormRoPEIndirectPosBf16Kv(
+    float* query, float* key, float* value, const float* query_weight,
+    const float* key_weight, std::uint32_t num_heads,
+    std::uint32_t num_key_value_heads, std::uint32_t head_dim,
+    const std::uint32_t* device_position, float rope_theta, float epsilon,
+    void* key_cache_bfloat16, void* value_cache_bfloat16,
+    std::uint32_t layer_index, std::uint32_t max_context, hipStream_t stream);
+
+[[nodiscard]] bool LaunchTextQkNormRoPEBatchedBf16Kv(
+    float* query, float* key, float* value, const float* query_weight,
+    const float* key_weight, std::uint32_t num_heads,
+    std::uint32_t num_key_value_heads, std::uint32_t head_dim, float rope_theta,
+    float epsilon, const TextSlotAttentionBf16Args& slot_args,
     std::uint32_t layer_index, hipStream_t stream);
 
 /// Exact Qwen3 RMSNorm ordering: normalize in float32, round to BF16, multiply
@@ -138,6 +172,34 @@ void LaunchTextBatchedAttention(
 [[nodiscard]] bool LaunchTextAttentionBatched(
     const float* query, float* out_context, void* out_context_bfloat16,
     const TextSlotAttentionArgs& slot_args, std::uint32_t layer_index,
+    std::uint32_t num_heads, std::uint32_t num_key_value_heads,
+    std::uint32_t head_dim, std::uint32_t max_sequence, hipStream_t stream);
+
+/// Multi-token attention over a lossless BF16 KV cache using vectorized 8-wave
+/// value accumulation. Bit-identical to the indirect-position and batched
+/// BF16-KV decode variants across all sequence lengths.
+void LaunchTextBatchedAttentionBf16Kv(
+    const float* query, const void* key_cache_bfloat16,
+    const void* value_cache_bfloat16, float* out_context,
+    void* out_context_bfloat16, std::uint32_t layer_index,
+    std::uint32_t start_position, std::size_t tokens, std::uint32_t max_context,
+    std::uint32_t num_heads, std::uint32_t num_key_value_heads,
+    std::uint32_t head_dim, hipStream_t stream);
+
+/// Graph-capturable batch-one decode attention over a lossless BF16 KV cache.
+[[nodiscard]] bool LaunchTextDecodeAttentionIndirectPosBf16Kv(
+    const float* query, const void* key_cache_bfloat16,
+    const void* value_cache_bfloat16, float* out_context,
+    void* out_context_bfloat16, std::uint32_t layer_index,
+    const std::uint32_t* device_position, std::uint32_t max_context,
+    std::uint32_t shared_capacity, std::uint32_t num_heads,
+    std::uint32_t num_key_value_heads, std::uint32_t head_dim,
+    hipStream_t stream);
+
+/// Batched per-slot decode attention over independent BF16 KV caches.
+[[nodiscard]] bool LaunchTextAttentionBatchedBf16Kv(
+    const float* query, float* out_context, void* out_context_bfloat16,
+    const TextSlotAttentionBf16Args& slot_args, std::uint32_t layer_index,
     std::uint32_t num_heads, std::uint32_t num_key_value_heads,
     std::uint32_t head_dim, std::uint32_t max_sequence, hipStream_t stream);
 

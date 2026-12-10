@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 #include "src/models/qwen3_asr/hip/text_ops.hpp"
 
@@ -512,13 +513,13 @@ __device__ void NormalizeAndRotateHead(float* values, const float* weight,
   __syncthreads();
 }
 
-template<std::uint32_t Threads>
+template<std::uint32_t Threads, typename KvElement>
 __launch_bounds__(Threads) __global__ void TextQkNormRoPEKernel(
     float* query, float* key, float* value, const float* query_weight,
     const float* key_weight, std::size_t batch_size, std::uint32_t num_heads,
     std::uint32_t num_key_value_heads, std::uint32_t head_dim,
     std::uint32_t start_position, float rope_theta, float epsilon,
-    float* key_cache, float* value_cache, std::uint32_t layer_index,
+    KvElement* key_cache, KvElement* value_cache, std::uint32_t layer_index,
     std::uint32_t max_context) {
   const std::size_t batch = blockIdx.y;
   const std::uint32_t head = blockIdx.x;
@@ -552,24 +553,29 @@ __launch_bounds__(Threads) __global__ void TextQkNormRoPEKernel(
          head_dim);
     for (std::uint32_t index = threadIdx.x; index < head_dim;
          index += blockDim.x) {
-      const float rounded =
-          static_cast<float>(hip_bfloat16(value[offset + index]));
+      const hip_bfloat16 rounded_bf16(value[offset + index]);
+      const float rounded = static_cast<float>(rounded_bf16);
       value[offset + index] = rounded;
       if (key_cache != nullptr) {
-        key_cache[cache_offset + index] = key[offset + index];
-        value_cache[cache_offset + index] = rounded;
+        if constexpr (std::is_same_v<KvElement, hip_bfloat16>) {
+          key_cache[cache_offset + index] = hip_bfloat16(key[offset + index]);
+          value_cache[cache_offset + index] = rounded_bf16;
+        } else {
+          key_cache[cache_offset + index] = key[offset + index];
+          value_cache[cache_offset + index] = rounded;
+        }
       }
     }
   }
 }
 
-template<std::uint32_t Threads>
+template<std::uint32_t Threads, typename KvElement>
 __launch_bounds__(Threads) __global__ void TextQkNormRoPEIndirectPosKernel(
     float* query, float* key, float* value, const float* query_weight,
     const float* key_weight, std::uint32_t num_heads,
     std::uint32_t num_key_value_heads, std::uint32_t head_dim,
     const std::uint32_t* __restrict__ device_position, float rope_theta,
-    float epsilon, float* key_cache, float* value_cache,
+    float epsilon, KvElement* key_cache, KvElement* value_cache,
     std::uint32_t layer_index, std::uint32_t max_context) {
   const std::uint32_t head = blockIdx.x;
   const std::uint32_t position = *device_position;
@@ -596,23 +602,28 @@ __launch_bounds__(Threads) __global__ void TextQkNormRoPEIndirectPosKernel(
          head_dim);
     for (std::uint32_t index = threadIdx.x; index < head_dim;
          index += blockDim.x) {
-      const float rounded =
-          static_cast<float>(hip_bfloat16(value[offset + index]));
+      const hip_bfloat16 rounded_bf16(value[offset + index]);
+      const float rounded = static_cast<float>(rounded_bf16);
       value[offset + index] = rounded;
       if (key_cache != nullptr) {
-        key_cache[cache_offset + index] = key[offset + index];
-        value_cache[cache_offset + index] = rounded;
+        if constexpr (std::is_same_v<KvElement, hip_bfloat16>) {
+          key_cache[cache_offset + index] = hip_bfloat16(key[offset + index]);
+          value_cache[cache_offset + index] = rounded_bf16;
+        } else {
+          key_cache[cache_offset + index] = key[offset + index];
+          value_cache[cache_offset + index] = rounded;
+        }
       }
     }
   }
 }
 
-template<std::uint32_t Threads>
+template<std::uint32_t Threads, typename KvElement, typename SlotArgs>
 __launch_bounds__(Threads) __global__ void TextQkNormRoPEBatchedKernel(
     float* query, float* key, float* value, const float* query_weight,
     const float* key_weight, std::uint32_t num_heads,
     std::uint32_t num_key_value_heads, std::uint32_t head_dim, float rope_theta,
-    float epsilon, TextSlotAttentionArgs slot_args, std::uint32_t layer_index) {
+    float epsilon, SlotArgs slot_args, std::uint32_t layer_index) {
   const std::uint32_t batch = blockIdx.y;
   const std::uint32_t head = blockIdx.x;
   if (batch >= slot_args.slots) {
@@ -640,8 +651,8 @@ __launch_bounds__(Threads) __global__ void TextQkNormRoPEBatchedKernel(
                                (static_cast<std::size_t>(head) * head_dim);
     NormalizeAndRotateHead(key + offset, key_weight, head_dim, epsilon,
                            position, rope_theta, shared_sum, normalized);
-    float* key_cache = slot_args.key_caches[batch];
-    float* value_cache = slot_args.value_caches[batch];
+    auto* key_cache = static_cast<KvElement*>(slot_args.key_caches[batch]);
+    auto* value_cache = static_cast<KvElement*>(slot_args.value_caches[batch]);
     const std::size_t cache_offset =
         ((((static_cast<std::size_t>(layer_index) * num_key_value_heads) +
            head) *
@@ -650,12 +661,17 @@ __launch_bounds__(Threads) __global__ void TextQkNormRoPEBatchedKernel(
          head_dim);
     for (std::uint32_t index = threadIdx.x; index < head_dim;
          index += blockDim.x) {
-      const float rounded =
-          static_cast<float>(hip_bfloat16(value[offset + index]));
+      const hip_bfloat16 rounded_bf16(value[offset + index]);
+      const float rounded = static_cast<float>(rounded_bf16);
       value[offset + index] = rounded;
       if (key_cache != nullptr) {
-        key_cache[cache_offset + index] = key[offset + index];
-        value_cache[cache_offset + index] = rounded;
+        if constexpr (std::is_same_v<KvElement, hip_bfloat16>) {
+          key_cache[cache_offset + index] = hip_bfloat16(key[offset + index]);
+          value_cache[cache_offset + index] = rounded_bf16;
+        } else {
+          key_cache[cache_offset + index] = key[offset + index];
+          value_cache[cache_offset + index] = rounded;
+        }
       }
     }
   }
@@ -858,44 +874,82 @@ __device__ void TextDecodeAttentionSingleSlot(
     constexpr std::uint32_t kWaves = kDecodeAttentionThreads / 32U;
     const std::uint32_t step = kWaves * kDecodeAttentionUnroll;
     std::size_t base = wave;
-    for (; base + (step - kWaves) < sequence; base += step) {
-      float dot[kDecodeAttentionUnroll];
+    if (vectors == 32U) {
+      const float4 q_reg = query_vec[lane];
+      for (; base + (step - kWaves) < sequence; base += step) {
+        float dot[kDecodeAttentionUnroll];
 #pragma unroll
-      for (std::uint32_t slot = 0U; slot < kDecodeAttentionUnroll; ++slot) {
-        const std::size_t key = base + (slot * kWaves);
-        dot[slot] = 0.0F;
+        for (std::uint32_t slot = 0U; slot < kDecodeAttentionUnroll; ++slot) {
+          const std::size_t key = base + (slot * kWaves);
+          const float4 k = reinterpret_cast<const float4*>(
+              cache_head + (key * head_dim))[lane];
+          dot[slot] = (q_reg.x * k.x) + (q_reg.y * k.y) + (q_reg.z * k.z) +
+                      (q_reg.w * k.w);
+        }
+#pragma unroll
+        for (std::uint32_t slot = 0U; slot < kDecodeAttentionUnroll; ++slot) {
+          for (int offset = 16; offset > 0; offset >>= 1) {
+            dot[slot] += __shfl_xor(dot[slot], offset);
+          }
+          if (lane == 0U) {
+            scores[base + (slot * kWaves)] = static_cast<float>(hip_bfloat16(
+                static_cast<float>(hip_bfloat16(dot[slot])) * scale));
+          }
+        }
+      }
+      for (std::size_t key = base; key < sequence; key += kWaves) {
+        const float4 k = reinterpret_cast<const float4*>(
+            cache_head + (key * head_dim))[lane];
+        float dot = (q_reg.x * k.x) + (q_reg.y * k.y) + (q_reg.z * k.z) +
+                    (q_reg.w * k.w);
+        for (int offset = 16; offset > 0; offset >>= 1) {
+          dot += __shfl_xor(dot, offset);
+        }
+        if (lane == 0U) {
+          scores[key] = static_cast<float>(
+              hip_bfloat16(static_cast<float>(hip_bfloat16(dot)) * scale));
+        }
+      }
+    } else {
+      for (; base + (step - kWaves) < sequence; base += step) {
+        float dot[kDecodeAttentionUnroll];
+#pragma unroll
+        for (std::uint32_t slot = 0U; slot < kDecodeAttentionUnroll; ++slot) {
+          const std::size_t key = base + (slot * kWaves);
+          dot[slot] = 0.0F;
+          for (std::uint32_t vector = lane; vector < vectors; vector += 32U) {
+            const float4 q = query_vec[vector];
+            const float4 k = reinterpret_cast<const float4*>(
+                cache_head + (key * head_dim))[vector];
+            dot[slot] += (q.x * k.x) + (q.y * k.y) + (q.z * k.z) + (q.w * k.w);
+          }
+        }
+#pragma unroll
+        for (std::uint32_t slot = 0U; slot < kDecodeAttentionUnroll; ++slot) {
+          for (int offset = 16; offset > 0; offset >>= 1) {
+            dot[slot] += __shfl_xor(dot[slot], offset);
+          }
+          if (lane == 0U) {
+            scores[base + (slot * kWaves)] = static_cast<float>(hip_bfloat16(
+                static_cast<float>(hip_bfloat16(dot[slot])) * scale));
+          }
+        }
+      }
+      for (std::size_t key = base; key < sequence; key += kWaves) {
+        float dot = 0.0F;
         for (std::uint32_t vector = lane; vector < vectors; vector += 32U) {
           const float4 q = query_vec[vector];
           const float4 k = reinterpret_cast<const float4*>(
               cache_head + (key * head_dim))[vector];
-          dot[slot] += (q.x * k.x) + (q.y * k.y) + (q.z * k.z) + (q.w * k.w);
+          dot += (q.x * k.x) + (q.y * k.y) + (q.z * k.z) + (q.w * k.w);
         }
-      }
-#pragma unroll
-      for (std::uint32_t slot = 0U; slot < kDecodeAttentionUnroll; ++slot) {
         for (int offset = 16; offset > 0; offset >>= 1) {
-          dot[slot] += __shfl_xor(dot[slot], offset);
+          dot += __shfl_xor(dot, offset);
         }
         if (lane == 0U) {
-          scores[base + (slot * kWaves)] = static_cast<float>(hip_bfloat16(
-              static_cast<float>(hip_bfloat16(dot[slot])) * scale));
+          scores[key] = static_cast<float>(
+              hip_bfloat16(static_cast<float>(hip_bfloat16(dot)) * scale));
         }
-      }
-    }
-    for (std::size_t key = base; key < sequence; key += kWaves) {
-      float dot = 0.0F;
-      for (std::uint32_t vector = lane; vector < vectors; vector += 32U) {
-        const float4 q = query_vec[vector];
-        const float4 k = reinterpret_cast<const float4*>(
-            cache_head + (key * head_dim))[vector];
-        dot += (q.x * k.x) + (q.y * k.y) + (q.z * k.z) + (q.w * k.w);
-      }
-      for (int offset = 16; offset > 0; offset >>= 1) {
-        dot += __shfl_xor(dot, offset);
-      }
-      if (lane == 0U) {
-        scores[key] = static_cast<float>(
-            hip_bfloat16(static_cast<float>(hip_bfloat16(dot)) * scale));
       }
     }
   } else {
@@ -1022,6 +1076,360 @@ __launch_bounds__(kDecodeAttentionThreads) __global__
       head_dim, head, reduction, scores);
 }
 
+__device__ __forceinline__ float DotFloat4Bf16x4(float4 q, uint2 kb) {
+  return (q.x * Bf16BitsToFloat(kb.x & 0xFFFFU)) +
+         (q.y * Bf16BitsToFloat(kb.x >> 16U)) +
+         (q.z * Bf16BitsToFloat(kb.y & 0xFFFFU)) +
+         (q.w * Bf16BitsToFloat(kb.y >> 16U));
+}
+
+__device__ __forceinline__ float BlockMax256(float val, float* shared) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val = fmaxf(val, __shfl_xor(val, offset, 32));
+  }
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t wave = threadIdx.x >> 5U;
+  if (lane == 0U) {
+    shared[wave] = val;
+  }
+  __syncthreads();
+  if (wave == 0U) {
+    float wv =
+        lane < 8U ? shared[lane] : -std::numeric_limits<float>::infinity();
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) {
+      wv = fmaxf(wv, __shfl_xor(wv, offset, 32));
+    }
+    if (lane == 0U) {
+      shared[0] = wv;
+    }
+  }
+  __syncthreads();
+  return shared[0];
+}
+
+__device__ __forceinline__ float BlockSum256(float val, float* shared) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val += __shfl_xor(val, offset, 32);
+  }
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t wave = threadIdx.x >> 5U;
+  if (lane == 0U) {
+    shared[wave] = val;
+  }
+  __syncthreads();
+  if (wave == 0U) {
+    float wv = lane < 8U ? shared[lane] : 0.0F;
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) {
+      wv += __shfl_xor(wv, offset, 32);
+    }
+    if (lane == 0U) {
+      shared[0] = wv;
+    }
+  }
+  __syncthreads();
+  return shared[0];
+}
+
+// Lossless BF16-KV attention helper shared by quantized prefill, indirect-pos
+// decode, and batched decode so all paths are bit-identical across B=1..8.
+// Reads half the KV bytes of FP32 and runs an 8-wave vectorized uint2 value
+// accumulation across all 256 threads with a 2-pass 512-float LDS reduction.
+__device__ void TextDecodeAttentionSingleSlotBf16Kv(
+    const float* __restrict__ query_head,
+    const hip_bfloat16* __restrict__ key_cache,
+    const hip_bfloat16* __restrict__ value_cache,
+    float* __restrict__ out_context_head,
+    hip_bfloat16* __restrict__ out_context_bfloat16_head,
+    std::uint32_t layer_index, std::uint32_t position,
+    std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_key_value_heads, std::uint32_t head_dim,
+    std::uint32_t head, float* reduction, float* scores) {
+  const std::uint32_t thread = threadIdx.x;
+  const std::uint32_t lane = thread & 31U;
+  const std::uint32_t wave = thread >> 5U;
+  constexpr std::uint32_t kWaves = kDecodeAttentionThreads / 32U;
+  const std::uint32_t key_value_head = head / (num_heads / num_key_value_heads);
+  const float scale = 1.0F / sqrtf(static_cast<float>(head_dim));
+  const std::size_t sequence = static_cast<std::size_t>(position) + 1U;
+  const std::size_t cache_head_stride =
+      static_cast<std::size_t>(max_context) * head_dim;
+  const hip_bfloat16* cache_head =
+      key_cache +
+      (((static_cast<std::size_t>(layer_index) * num_key_value_heads) +
+        key_value_head) *
+       cache_head_stride);
+  const hip_bfloat16* value_head =
+      value_cache +
+      (((static_cast<std::size_t>(layer_index) * num_key_value_heads) +
+        key_value_head) *
+       cache_head_stride);
+
+  const auto* query_vec = reinterpret_cast<const float4*>(query_head);
+  const std::uint32_t vectors = head_dim / 4U;
+
+  if (vectors == 32U) {
+    const float4 q_reg = query_vec[lane];
+    constexpr std::uint32_t kQUnroll = 4U;
+    constexpr std::uint32_t kStep = kWaves * kQUnroll;
+    std::size_t base = wave;
+    for (; base + (kStep - kWaves) < sequence; base += kStep) {
+      uint2 k_raw[kQUnroll];
+#pragma unroll
+      for (std::uint32_t slot = 0U; slot < kQUnroll; ++slot) {
+        const std::size_t key = base + (slot * kWaves);
+        k_raw[slot] =
+            reinterpret_cast<const uint2*>(cache_head + (key * head_dim))[lane];
+      }
+#pragma unroll
+      for (std::uint32_t slot = 0U; slot < kQUnroll; ++slot) {
+        float dot = DotFloat4Bf16x4(q_reg, k_raw[slot]);
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+          dot += __shfl_xor(dot, offset);
+        }
+        if (lane == 0U) {
+          scores[base + (slot * kWaves)] = static_cast<float>(
+              hip_bfloat16(static_cast<float>(hip_bfloat16(dot)) * scale));
+        }
+      }
+    }
+    for (std::size_t key = base; key < sequence; key += kWaves) {
+      const uint2 k_raw =
+          reinterpret_cast<const uint2*>(cache_head + (key * head_dim))[lane];
+      float dot = DotFloat4Bf16x4(q_reg, k_raw);
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        dot += __shfl_xor(dot, offset);
+      }
+      if (lane == 0U) {
+        scores[key] = static_cast<float>(
+            hip_bfloat16(static_cast<float>(hip_bfloat16(dot)) * scale));
+      }
+    }
+  } else {
+    for (std::size_t key = wave; key < sequence; key += kWaves) {
+      const auto* key_vec =
+          reinterpret_cast<const uint2*>(cache_head + (key * head_dim));
+      float dot = 0.0F;
+      for (std::uint32_t vector = lane; vector < vectors; vector += 32U) {
+        dot += DotFloat4Bf16x4(query_vec[vector], key_vec[vector]);
+      }
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        dot += __shfl_xor(dot, offset);
+      }
+      if (lane == 0U) {
+        scores[key] = static_cast<float>(
+            hip_bfloat16(static_cast<float>(hip_bfloat16(dot)) * scale));
+      }
+    }
+  }
+  __syncthreads();
+
+  float local_maximum = -std::numeric_limits<float>::infinity();
+  for (std::size_t key = thread; key < sequence; key += blockDim.x) {
+    local_maximum = fmaxf(local_maximum, scores[key]);
+  }
+  const float maximum = BlockMax256(local_maximum, reduction);
+
+  float local_sum = 0.0F;
+  for (std::size_t key = thread; key < sequence; key += blockDim.x) {
+    const float value = expf(scores[key] - maximum);
+    scores[key] = value;
+    local_sum += value;
+  }
+  const float inverse_sum = 1.0F / BlockSum256(local_sum, reduction);
+  for (std::size_t key = thread; key < sequence; key += blockDim.x) {
+    scores[key] = static_cast<float>(hip_bfloat16(scores[key] * inverse_sum));
+  }
+  __syncthreads();
+
+  if (vectors == 32U) {
+    float acc0 = 0.0F;
+    float acc1 = 0.0F;
+    float acc2 = 0.0F;
+    float acc3 = 0.0F;
+    constexpr std::uint32_t kVUnroll = 4U;
+    constexpr std::uint32_t kVStep = kWaves * kVUnroll;
+    std::size_t key = wave;
+    for (; key + (kVStep - kWaves) < sequence; key += kVStep) {
+      uint2 vr[kVUnroll];
+      float p[kVUnroll];
+#pragma unroll
+      for (std::uint32_t s = 0U; s < kVUnroll; ++s) {
+        const std::size_t k_idx = key + (s * kWaves);
+        vr[s] = reinterpret_cast<const uint2*>(value_head +
+                                               (k_idx * head_dim))[lane];
+        p[s] = scores[k_idx];
+      }
+#pragma unroll
+      for (std::uint32_t s = 0U; s < kVUnroll; ++s) {
+        const float ps = p[s];
+        const std::uint32_t w0 = vr[s].x;
+        const std::uint32_t w1 = vr[s].y;
+        acc0 = fmaf(ps, Bf16BitsToFloat(w0 & 0xFFFFU), acc0);
+        acc1 = fmaf(ps, Bf16BitsToFloat(w0 >> 16U), acc1);
+        acc2 = fmaf(ps, Bf16BitsToFloat(w1 & 0xFFFFU), acc2);
+        acc3 = fmaf(ps, Bf16BitsToFloat(w1 >> 16U), acc3);
+      }
+    }
+    for (; key < sequence; key += kWaves) {
+      const uint2 vr =
+          reinterpret_cast<const uint2*>(value_head + (key * head_dim))[lane];
+      const float ps = scores[key];
+      acc0 = fmaf(ps, Bf16BitsToFloat(vr.x & 0xFFFFU), acc0);
+      acc1 = fmaf(ps, Bf16BitsToFloat(vr.x >> 16U), acc1);
+      acc2 = fmaf(ps, Bf16BitsToFloat(vr.y & 0xFFFFU), acc2);
+      acc3 = fmaf(ps, Bf16BitsToFloat(vr.y >> 16U), acc3);
+    }
+
+    reduction[(wave * 64U) + lane] = acc0;
+    reduction[(wave * 64U) + 32U + lane] = acc1;
+    __syncthreads();
+    float r0 = 0.0F;
+    float r1 = 0.0F;
+    if (wave == 0U) {
+#pragma unroll
+      for (std::uint32_t w = 0U; w < kWaves; ++w) {
+        r0 += reduction[(w * 64U) + lane];
+        r1 += reduction[(w * 64U) + 32U + lane];
+      }
+    }
+    __syncthreads();
+
+    reduction[(wave * 64U) + lane] = acc2;
+    reduction[(wave * 64U) + 32U + lane] = acc3;
+    __syncthreads();
+    if (wave == 0U) {
+      float r2 = 0.0F;
+      float r3 = 0.0F;
+#pragma unroll
+      for (std::uint32_t w = 0U; w < kWaves; ++w) {
+        r2 += reduction[(w * 64U) + lane];
+        r3 += reduction[(w * 64U) + 32U + lane];
+      }
+      reinterpret_cast<float4*>(out_context_head)[lane] =
+          make_float4(r0, r1, r2, r3);
+      if (out_context_bfloat16_head != nullptr) {
+        const std::uint32_t p01 =
+            static_cast<std::uint32_t>(hip_bfloat16(r0).data) |
+            (static_cast<std::uint32_t>(hip_bfloat16(r1).data) << 16U);
+        const std::uint32_t p23 =
+            static_cast<std::uint32_t>(hip_bfloat16(r2).data) |
+            (static_cast<std::uint32_t>(hip_bfloat16(r3).data) << 16U);
+        reinterpret_cast<uint2*>(out_context_bfloat16_head)[lane] =
+            make_uint2(p01, p23);
+      }
+    }
+  } else if (thread < head_dim) {
+    float context = 0.0F;
+    for (std::size_t key = 0U; key < sequence; ++key) {
+      context += scores[key] *
+                 static_cast<float>(value_head[(key * head_dim) + thread]);
+    }
+    out_context_head[thread] = context;
+    if (out_context_bfloat16_head != nullptr) {
+      out_context_bfloat16_head[thread] = hip_bfloat16(context);
+    }
+  }
+}
+
+__launch_bounds__(kDecodeAttentionThreads) __global__
+    void TextBatchedAttentionBf16KvKernel(
+        const float* __restrict__ query,
+        const hip_bfloat16* __restrict__ key_cache,
+        const hip_bfloat16* __restrict__ value_cache,
+        float* __restrict__ out_context,
+        hip_bfloat16* __restrict__ out_context_bfloat16,
+        std::uint32_t layer_index, std::uint32_t start_position,
+        std::size_t batch_size, std::uint32_t max_context,
+        std::uint32_t num_heads, std::uint32_t num_key_value_heads,
+        std::uint32_t head_dim) {
+  const std::uint32_t head = blockIdx.x;
+  const std::uint32_t token = blockIdx.y;
+  if (head >= num_heads || token >= batch_size) {
+    return;
+  }
+  __shared__ float reduction[512];
+  extern __shared__ float scores[];
+  const std::uint32_t position = start_position + token;
+  const std::size_t head_offset =
+      ((static_cast<std::size_t>(token) * num_heads) + head) * head_dim;
+  TextDecodeAttentionSingleSlotBf16Kv(
+      query + head_offset, key_cache, value_cache, out_context + head_offset,
+      out_context_bfloat16 != nullptr ? out_context_bfloat16 + head_offset
+                                      : nullptr,
+      layer_index, position, max_context, num_heads, num_key_value_heads,
+      head_dim, head, reduction, scores);
+}
+
+__launch_bounds__(kDecodeAttentionThreads) __global__
+    void TextDecodeAttentionIndirectPosBf16KvKernel(
+        const float* __restrict__ query,
+        const hip_bfloat16* __restrict__ key_cache,
+        const hip_bfloat16* __restrict__ value_cache,
+        float* __restrict__ out_context,
+        hip_bfloat16* __restrict__ out_context_bfloat16,
+        std::uint32_t layer_index,
+        const std::uint32_t* __restrict__ device_position,
+        std::uint32_t max_context, std::uint32_t shared_capacity,
+        std::uint32_t num_heads, std::uint32_t num_key_value_heads,
+        std::uint32_t head_dim) {
+  const std::uint32_t head = blockIdx.x;
+  if (head >= num_heads) {
+    return;
+  }
+  const std::uint32_t position = *device_position;
+  if (position >= max_context || position >= shared_capacity) {
+    return;
+  }
+  __shared__ float reduction[512];
+  extern __shared__ float scores[];
+  const std::size_t head_offset = static_cast<std::size_t>(head) * head_dim;
+  TextDecodeAttentionSingleSlotBf16Kv(
+      query + head_offset, key_cache, value_cache, out_context + head_offset,
+      out_context_bfloat16 != nullptr ? out_context_bfloat16 + head_offset
+                                      : nullptr,
+      layer_index, position, max_context, num_heads, num_key_value_heads,
+      head_dim, head, reduction, scores);
+}
+
+__launch_bounds__(kDecodeAttentionThreads) __global__
+    void TextAttentionBatchedBf16KvKernel(
+        const float* __restrict__ query, float* __restrict__ out_context,
+        hip_bfloat16* __restrict__ out_context_bfloat16,
+        TextSlotAttentionBf16Args slot_args, std::uint32_t layer_index,
+        std::uint32_t shared_capacity, std::uint32_t num_heads,
+        std::uint32_t num_key_value_heads, std::uint32_t head_dim) {
+  const std::uint32_t head = blockIdx.x;
+  const std::uint32_t batch = blockIdx.y;
+  if (head >= num_heads || batch >= slot_args.slots) {
+    return;
+  }
+  const std::uint32_t position = slot_args.positions[batch];
+  const std::uint32_t max_context = slot_args.capacities[batch];
+  if (position >= max_context || position >= shared_capacity) {
+    return;
+  }
+  __shared__ float reduction[512];
+  extern __shared__ float scores[];
+  const std::size_t head_offset =
+      ((static_cast<std::size_t>(batch) * num_heads) + head) * head_dim;
+  TextDecodeAttentionSingleSlotBf16Kv(
+      query + head_offset,
+      static_cast<const hip_bfloat16*>(slot_args.key_caches[batch]),
+      static_cast<const hip_bfloat16*>(slot_args.value_caches[batch]),
+      out_context + head_offset,
+      out_context_bfloat16 != nullptr ? out_context_bfloat16 + head_offset
+                                      : nullptr,
+      layer_index, position, max_context, num_heads, num_key_value_heads,
+      head_dim, head, reduction, scores);
+}
+
 __launch_bounds__(256) __global__
     void TextRMSNormKernel(const float* input, const float* weight,
                            hip_bfloat16* output, std::size_t batch_size,
@@ -1064,6 +1472,33 @@ __launch_bounds__(256) __global__ void TextResidualAddRMSNormKernel(
   float* row = hidden + (batch * dimension);
   const float* update_row = update + (batch * dimension);
   hip_bfloat16* output_row = output + (batch * dimension);
+  __shared__ float shared_sum[256];
+  if (dimension == 2048U) {
+    float cached[8];
+    float sum_squared = 0.0F;
+#pragma unroll
+    for (std::size_t k = 0U; k < 8U; ++k) {
+      const std::size_t index = thread + (k * 256U);
+      const float left = static_cast<float>(hip_bfloat16(row[index]));
+      const float right = static_cast<float>(hip_bfloat16(update_row[index]));
+      const float sum = static_cast<float>(hip_bfloat16(left + right));
+      row[index] = sum;
+      cached[k] = sum;
+      sum_squared += sum * sum;
+    }
+    shared_sum[thread] = sum_squared;
+    __syncthreads();
+    FinishNormSum(shared_sum);
+    const float inverse_rms = rsqrtf((shared_sum[0] / 2048.0F) + epsilon);
+#pragma unroll
+    for (std::size_t k = 0U; k < 8U; ++k) {
+      const std::size_t index = thread + (k * 256U);
+      const float normalized =
+          static_cast<float>(hip_bfloat16(cached[k] * inverse_rms));
+      output_row[index] = hip_bfloat16(normalized * weight[index]);
+    }
+    return;
+  }
   float sum_squared = 0.0F;
   for (std::size_t index = thread; index < dimension; index += blockDim.x) {
     const float left = static_cast<float>(hip_bfloat16(row[index]));
@@ -1072,7 +1507,6 @@ __launch_bounds__(256) __global__ void TextResidualAddRMSNormKernel(
     row[index] = sum;
     sum_squared += sum * sum;
   }
-  __shared__ float shared_sum[256];
   shared_sum[thread] = sum_squared;
   __syncthreads();
   FinishNormSum(shared_sum);
@@ -1168,7 +1602,7 @@ dim3 Grid(std::size_t count) {
   return dim3(static_cast<unsigned int>((count + kBlock - 1U) / kBlock));
 }
 
-constexpr unsigned int kQuantWavesPerBlock = 4U;
+constexpr unsigned int kQuantWavesPerBlock = 8U;
 constexpr unsigned int kQuantBlockThreads = kQuantWavesPerBlock * 32U;
 constexpr unsigned int kQuantB1WavesPerBlock = 8U;
 constexpr unsigned int kQuantB1BlockThreads = kQuantB1WavesPerBlock * 32U;
@@ -1329,6 +1763,102 @@ __device__ __forceinline__ float Q4GroupDotOnly(Vec16 qw, Vec16 x0, Vec16 x1,
          (Q4WordDotOnly(qw[2], x2) + Q4WordDotOnly(qw[3], x3));
 }
 
+template<std::uint32_t Batch>
+__device__ __forceinline__ void Q8HalfDotBatched(Vec16 qw,
+                                                 const Vec16* shared_input,
+                                                 std::uint32_t off,
+                                                 float (&dots)[Batch]) {
+  auto s8 = [](std::uint32_t word, unsigned int shift) {
+    return static_cast<float>(
+        static_cast<std::int8_t>((word >> shift) & 0xFFU));
+  };
+  float d0[Batch];
+  float d1[Batch];
+#pragma unroll
+  for (std::uint32_t b = 0U; b < Batch; ++b) {
+    d0[b] = 0.0F;
+    d1[b] = 0.0F;
+  }
+#pragma unroll
+  for (std::uint32_t w = 0U; w < 4U; ++w) {
+    const std::uint32_t qword = qw[w];
+    const float f0 = s8(qword, 0U);
+    const float f1 = s8(qword, 8U);
+    const float f2 = s8(qword, 16U);
+    const float f3 = s8(qword, 24U);
+    const std::uint32_t vec_idx = w >> 1U;
+    const std::uint32_t word_base = (w & 1U) * 2U;
+#pragma unroll
+    for (std::uint32_t b = 0U; b < Batch; ++b) {
+      const Vec16 xv =
+          shared_input[(b * kQuantTileVecs) + (off * 2U) + vec_idx];
+      const std::uint32_t xw0 = xv[word_base];
+      const std::uint32_t xw1 = xv[word_base + 1U];
+      d0[b] = fmaf(f0, LowBf16Word(xw0), d0[b]);
+      d1[b] = fmaf(f1, HighBf16Word(xw0), d1[b]);
+      d0[b] = fmaf(f2, LowBf16Word(xw1), d0[b]);
+      d1[b] = fmaf(f3, HighBf16Word(xw1), d1[b]);
+    }
+  }
+#pragma unroll
+  for (std::uint32_t b = 0U; b < Batch; ++b) {
+    dots[b] = d0[b] + d1[b];
+  }
+}
+
+template<std::uint32_t Batch>
+__device__ __forceinline__ void Q4GroupDotOnlyBatched(Vec16 qw,
+                                                      const Vec16* shared_input,
+                                                      std::uint32_t lane,
+                                                      float (&dots)[Batch]) {
+  float d0[Batch];
+  float d1[Batch];
+#pragma unroll
+  for (std::uint32_t b = 0U; b < Batch; ++b) {
+    d0[b] = 0.0F;
+    d1[b] = 0.0F;
+  }
+#pragma unroll
+  for (std::uint32_t w = 0U; w < 4U; ++w) {
+    const std::uint32_t qword = qw[w];
+    const float f0 = static_cast<float>(qword & 0xFU);
+    const float f1 = static_cast<float>((qword >> 4U) & 0xFU);
+    const float f2 = static_cast<float>((qword >> 8U) & 0xFU);
+    const float f3 = static_cast<float>((qword >> 12U) & 0xFU);
+    const float f4 = static_cast<float>((qword >> 16U) & 0xFU);
+    const float f5 = static_cast<float>((qword >> 20U) & 0xFU);
+    const float f6 = static_cast<float>((qword >> 24U) & 0xFU);
+    const float f7 = static_cast<float>((qword >> 28U) & 0xFU);
+#pragma unroll
+    for (std::uint32_t b = 0U; b < Batch; ++b) {
+      const Vec16 xv = shared_input[(b * kQuantTileVecs) + (lane * 4U) + w];
+      float a0 = 0.0F;
+      float a1 = 0.0F;
+      a0 = fmaf(f0, LowBf16Word(xv[0]), a0);
+      a1 = fmaf(f1, HighBf16Word(xv[0]), a1);
+      a0 = fmaf(f2, LowBf16Word(xv[1]), a0);
+      a1 = fmaf(f3, HighBf16Word(xv[1]), a1);
+      a0 = fmaf(f4, LowBf16Word(xv[2]), a0);
+      a1 = fmaf(f5, HighBf16Word(xv[2]), a1);
+      a0 = fmaf(f6, LowBf16Word(xv[3]), a0);
+      a1 = fmaf(f7, HighBf16Word(xv[3]), a1);
+      if (w == 0U) {
+        d0[b] = a0 + a1;
+      } else if (w == 1U) {
+        d0[b] += a0 + a1;
+      } else if (w == 2U) {
+        d1[b] = a0 + a1;
+      } else {
+        d1[b] += a0 + a1;
+      }
+    }
+  }
+#pragma unroll
+  for (std::uint32_t b = 0U; b < Batch; ++b) {
+    dots[b] = d0[b] + d1[b];
+  }
+}
+
 __device__ __forceinline__ void Q4GroupDotOnlyPair(Vec16 qw0, Vec16 qw1,
                                                    Vec16 x0, Vec16 x1, Vec16 x2,
                                                    Vec16 x3, float& out0,
@@ -1478,7 +2008,8 @@ struct Q4DecodeGemvTensors {
   std::uint32_t total_rows;
 };
 
-__launch_bounds__(kQuantB1BlockThreads, 2) __global__
+template<std::uint32_t WavesPerBlock>
+__launch_bounds__(WavesPerBlock * 32U, WavesPerBlock == 4U ? 4 : 2) __global__
     void TextQ8_0DecodeGemvKernel(Q8DecodeGemvTensors tensors,
                                   const hip_bfloat16* __restrict__ input,
                                   std::uint32_t packed_halves) {
@@ -1492,7 +2023,7 @@ __launch_bounds__(kQuantB1BlockThreads, 2) __global__
 
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t wave = threadIdx.x >> 5U;
-  const std::uint32_t row0 = ((blockIdx.x * kQuantB1WavesPerBlock) + wave) * 2U;
+  const std::uint32_t row0 = ((blockIdx.x * WavesPerBlock) + wave) * 2U;
   if (row0 >= tensors.total_rows) {
     return;
   }
@@ -1636,13 +2167,25 @@ __launch_bounds__(kQuantBlockThreads, MinBlocks) __global__
                                           ? kTileHalves
                                           : (packed_halves - tile_h);
     const std::uint32_t tile_vecs = tile_halves * 2U;
+    if (tile_vecs == kQuantTileVecs) {
+      for (std::uint32_t idx = threadIdx.x; idx < Batch * kQuantTileVecs;
+           idx += blockDim.x) {
+        const std::uint32_t b = idx >> 7U;
+        const std::uint32_t i = idx & 127U;
+        shared_input[idx] =
+            input_vec[(static_cast<std::size_t>(b) * k_vectors) +
+                      (tile_h * 2U) + i];
+      }
+    } else {
 #pragma unroll
-    for (std::uint32_t b = 0U; b < Batch; ++b) {
-      const Vec16* src =
-          input_vec + (static_cast<std::size_t>(b) * k_vectors) + (tile_h * 2U);
-      Vec16* dst = shared_input + (b * kQuantTileVecs);
-      for (std::uint32_t i = threadIdx.x; i < tile_vecs; i += blockDim.x) {
-        dst[i] = src[i];
+      for (std::uint32_t b = 0U; b < Batch; ++b) {
+        const Vec16* src = input_vec +
+                           (static_cast<std::size_t>(b) * k_vectors) +
+                           (tile_h * 2U);
+        Vec16* dst = shared_input + (b * kQuantTileVecs);
+        for (std::uint32_t i = threadIdx.x; i < tile_vecs; i += blockDim.x) {
+          dst[i] = src[i];
+        }
       }
     }
     __syncthreads();
@@ -1652,10 +2195,11 @@ __launch_bounds__(kQuantBlockThreads, MinBlocks) __global__
         const std::uint32_t p = tile_h + off;
         const Vec16 qw = qs_row[p];
         const float sc = __half2float(scale_row[p >> 1U]);
+        float hdots[Batch];
+        Q8HalfDotBatched<Batch>(qw, shared_input, off, hdots);
 #pragma unroll
         for (std::uint32_t b = 0U; b < Batch; ++b) {
-          const Vec16* xv = shared_input + (b * kQuantTileVecs) + (off * 2U);
-          dots[b] = fmaf(sc, Q8HalfDot(qw, xv[0], xv[1]), dots[b]);
+          dots[b] = fmaf(sc, hdots[b], dots[b]);
         }
       }
     }
@@ -1682,7 +2226,8 @@ __launch_bounds__(kQuantBlockThreads, MinBlocks) __global__
   }
 }
 
-__launch_bounds__(kQuantB1BlockThreads, 2) __global__
+template<std::uint32_t WavesPerBlock>
+__launch_bounds__(WavesPerBlock * 32U, WavesPerBlock == 4U ? 4 : 2) __global__
     void TextQ4_1DecodeGemvKernel(Q4DecodeGemvTensors tensors,
                                   const hip_bfloat16* __restrict__ input,
                                   std::uint32_t groups_per_row) {
@@ -1704,7 +2249,7 @@ __launch_bounds__(kQuantB1BlockThreads, 2) __global__
 
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t wave = threadIdx.x >> 5U;
-  const std::uint32_t row0 = ((blockIdx.x * kQuantB1WavesPerBlock) + wave) * 2U;
+  const std::uint32_t row0 = ((blockIdx.x * WavesPerBlock) + wave) * 2U;
   if (row0 >= tensors.total_rows) {
     return;
   }
@@ -1852,20 +2397,38 @@ __launch_bounds__(kQuantBlockThreads, MinBlocks) __global__
         tile_g + kQuantTileGroups <= groups_per_row ? kQuantTileGroups
                                                     : (groups_per_row - tile_g);
     const std::uint32_t tile_vecs = tile_groups * 4U;
-#pragma unroll
-    for (std::uint32_t b = 0U; b < Batch; ++b) {
-      const Vec16* src =
-          input_vec + (static_cast<std::size_t>(b) * k_vectors) + (tile_g * 4U);
-      Vec16* dst = shared_input + (b * kQuantTileVecs);
-      float* dst_sum = shared_xsum + (b * kQuantTileGroups);
-      for (std::uint32_t i = threadIdx.x; i < tile_vecs; i += blockDim.x) {
-        const Vec16 v = src[i];
-        dst[i] = v;
+    if (tile_vecs == kQuantTileVecs) {
+      for (std::uint32_t idx = threadIdx.x; idx < Batch * kQuantTileVecs;
+           idx += blockDim.x) {
+        const std::uint32_t b = idx >> 7U;
+        const std::uint32_t i = idx & 127U;
+        const Vec16 v = input_vec[(static_cast<std::size_t>(b) * k_vectors) +
+                                  (tile_g * 4U) + i];
+        shared_input[idx] = v;
         float s = SumVec16Bf16(v);
         s += __shfl_xor(s, 1, 32);
         s += __shfl_xor(s, 2, 32);
         if ((i & 3U) == 0U) {
-          dst_sum[i >> 2U] = s;
+          shared_xsum[(b * kQuantTileGroups) + (i >> 2U)] = s;
+        }
+      }
+    } else {
+#pragma unroll
+      for (std::uint32_t b = 0U; b < Batch; ++b) {
+        const Vec16* src = input_vec +
+                           (static_cast<std::size_t>(b) * k_vectors) +
+                           (tile_g * 4U);
+        Vec16* dst = shared_input + (b * kQuantTileVecs);
+        float* dst_sum = shared_xsum + (b * kQuantTileGroups);
+        for (std::uint32_t i = threadIdx.x; i < tile_vecs; i += blockDim.x) {
+          const Vec16 v = src[i];
+          dst[i] = v;
+          float s = SumVec16Bf16(v);
+          s += __shfl_xor(s, 1, 32);
+          s += __shfl_xor(s, 2, 32);
+          if ((i & 3U) == 0U) {
+            dst_sum[i >> 2U] = s;
+          }
         }
       }
     }
@@ -1877,12 +2440,12 @@ __launch_bounds__(kQuantBlockThreads, MinBlocks) __global__
       const __half2 sm = sm_row[g];
       const float scale = __low2float(sm);
       const float min_val = __high2float(sm);
+      float gdots[Batch];
+      Q4GroupDotOnlyBatched<Batch>(qw, shared_input, lane, gdots);
 #pragma unroll
       for (std::uint32_t b = 0U; b < Batch; ++b) {
-        const Vec16* xv = shared_input + (b * kQuantTileVecs) + (lane * 4U);
-        const float dot = Q4GroupDotOnly(qw, xv[0], xv[1], xv[2], xv[3]);
         sums[b] = fmaf(
-            scale, dot,
+            scale, gdots[b],
             fmaf(min_val, shared_xsum[(b * kQuantTileGroups) + lane], sums[b]));
       }
     }
@@ -2029,13 +2592,25 @@ __launch_bounds__(kQuantBlockThreads, MinBlocks) __global__
                                           ? kTileHalves
                                           : (packed_halves - tile_h);
     const std::uint32_t tile_vecs = tile_halves * 2U;
+    if (tile_vecs == kQuantTileVecs) {
+      for (std::uint32_t idx = threadIdx.x; idx < Batch * kQuantTileVecs;
+           idx += blockDim.x) {
+        const std::uint32_t b = idx >> 7U;
+        const std::uint32_t i = idx & 127U;
+        shared_input[idx] =
+            input_vec[(static_cast<std::size_t>(b) * k_vectors) +
+                      (tile_h * 2U) + i];
+      }
+    } else {
 #pragma unroll
-    for (std::uint32_t b = 0U; b < Batch; ++b) {
-      const Vec16* src =
-          input_vec + (static_cast<std::size_t>(b) * k_vectors) + (tile_h * 2U);
-      Vec16* dst = shared_input + (b * kQuantTileVecs);
-      for (std::uint32_t i = threadIdx.x; i < tile_vecs; i += blockDim.x) {
-        dst[i] = src[i];
+      for (std::uint32_t b = 0U; b < Batch; ++b) {
+        const Vec16* src = input_vec +
+                           (static_cast<std::size_t>(b) * k_vectors) +
+                           (tile_h * 2U);
+        Vec16* dst = shared_input + (b * kQuantTileVecs);
+        for (std::uint32_t i = threadIdx.x; i < tile_vecs; i += blockDim.x) {
+          dst[i] = src[i];
+        }
       }
     }
     __syncthreads();
@@ -2047,13 +2622,17 @@ __launch_bounds__(kQuantBlockThreads, MinBlocks) __global__
         const Vec16 uqw = uq_row[p];
         const float gsc = __half2float(gs_row[p >> 1U]);
         const float usc = __half2float(us_row[p >> 1U]);
+        float gdots[Batch];
+        Q8HalfDotBatched<Batch>(gqw, shared_input, off, gdots);
 #pragma unroll
         for (std::uint32_t b = 0U; b < Batch; ++b) {
-          const Vec16* xv = shared_input + (b * kQuantTileVecs) + (off * 2U);
-          const Vec16 x0 = xv[0];
-          const Vec16 x1 = xv[1];
-          g_sums[b] = fmaf(gsc, Q8HalfDot(gqw, x0, x1), g_sums[b]);
-          u_sums[b] = fmaf(usc, Q8HalfDot(uqw, x0, x1), u_sums[b]);
+          g_sums[b] = fmaf(gsc, gdots[b], g_sums[b]);
+        }
+        float udots[Batch];
+        Q8HalfDotBatched<Batch>(uqw, shared_input, off, udots);
+#pragma unroll
+        for (std::uint32_t b = 0U; b < Batch; ++b) {
+          u_sums[b] = fmaf(usc, udots[b], u_sums[b]);
         }
       }
     }
@@ -2206,20 +2785,38 @@ __launch_bounds__(kQuantBlockThreads, MinBlocks) __global__
         tile_g + kQuantTileGroups <= groups_per_row ? kQuantTileGroups
                                                     : (groups_per_row - tile_g);
     const std::uint32_t tile_vecs = tile_groups * 4U;
-#pragma unroll
-    for (std::uint32_t b = 0U; b < Batch; ++b) {
-      const Vec16* src =
-          input_vec + (static_cast<std::size_t>(b) * k_vectors) + (tile_g * 4U);
-      Vec16* dst = shared_input + (b * kQuantTileVecs);
-      float* dst_sum = shared_xsum + (b * kQuantTileGroups);
-      for (std::uint32_t i = threadIdx.x; i < tile_vecs; i += blockDim.x) {
-        const Vec16 v = src[i];
-        dst[i] = v;
+    if (tile_vecs == kQuantTileVecs) {
+      for (std::uint32_t idx = threadIdx.x; idx < Batch * kQuantTileVecs;
+           idx += blockDim.x) {
+        const std::uint32_t b = idx >> 7U;
+        const std::uint32_t i = idx & 127U;
+        const Vec16 v = input_vec[(static_cast<std::size_t>(b) * k_vectors) +
+                                  (tile_g * 4U) + i];
+        shared_input[idx] = v;
         float s = SumVec16Bf16(v);
         s += __shfl_xor(s, 1, 32);
         s += __shfl_xor(s, 2, 32);
         if ((i & 3U) == 0U) {
-          dst_sum[i >> 2U] = s;
+          shared_xsum[(b * kQuantTileGroups) + (i >> 2U)] = s;
+        }
+      }
+    } else {
+#pragma unroll
+      for (std::uint32_t b = 0U; b < Batch; ++b) {
+        const Vec16* src = input_vec +
+                           (static_cast<std::size_t>(b) * k_vectors) +
+                           (tile_g * 4U);
+        Vec16* dst = shared_input + (b * kQuantTileVecs);
+        float* dst_sum = shared_xsum + (b * kQuantTileGroups);
+        for (std::uint32_t i = threadIdx.x; i < tile_vecs; i += blockDim.x) {
+          const Vec16 v = src[i];
+          dst[i] = v;
+          float s = SumVec16Bf16(v);
+          s += __shfl_xor(s, 1, 32);
+          s += __shfl_xor(s, 2, 32);
+          if ((i & 3U) == 0U) {
+            dst_sum[i >> 2U] = s;
+          }
         }
       }
     }
@@ -2235,18 +2832,19 @@ __launch_bounds__(kQuantBlockThreads, MinBlocks) __global__
       const float g_min = __high2float(gsm);
       const float u_scale = __low2float(usm);
       const float u_min = __high2float(usm);
+      float gdots[Batch];
+      Q4GroupDotOnlyBatched<Batch>(gqw, shared_input, lane, gdots);
 #pragma unroll
       for (std::uint32_t b = 0U; b < Batch; ++b) {
-        const Vec16* xv = shared_input + (b * kQuantTileVecs) + (lane * 4U);
-        const Vec16 x0 = xv[0];
-        const Vec16 x1 = xv[1];
-        const Vec16 x2 = xv[2];
-        const Vec16 x3 = xv[3];
         const float xs = shared_xsum[(b * kQuantTileGroups) + lane];
-        g_sums[b] = fmaf(g_scale, Q4GroupDotOnly(gqw, x0, x1, x2, x3),
-                         fmaf(g_min, xs, g_sums[b]));
-        u_sums[b] = fmaf(u_scale, Q4GroupDotOnly(uqw, x0, x1, x2, x3),
-                         fmaf(u_min, xs, u_sums[b]));
+        g_sums[b] = fmaf(g_scale, gdots[b], fmaf(g_min, xs, g_sums[b]));
+      }
+      float udots[Batch];
+      Q4GroupDotOnlyBatched<Batch>(uqw, shared_input, lane, udots);
+#pragma unroll
+      for (std::uint32_t b = 0U; b < Batch; ++b) {
+        const float xs = shared_xsum[(b * kQuantTileGroups) + lane];
+        u_sums[b] = fmaf(u_scale, udots[b], fmaf(u_min, xs, u_sums[b]));
       }
     }
     if (tile_g + kQuantTileGroups < groups_per_row) {
@@ -2281,10 +2879,13 @@ __device__ __forceinline__ WmmaV8F32 WmmaBf16(WmmaV16Bf16 a, WmmaV16Bf16 b,
   return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 }
 
-__device__ __forceinline__ short FloatToBf16Short(float v) {
-  const std::uint32_t u = __float_as_uint(v);
-  const std::uint32_t rounded = u + 0x7FFFU + ((u >> 16U) & 1U);
-  return static_cast<short>(rounded >> 16U);
+__device__ __forceinline__ std::uint32_t PackTwoFloatsToBf16(float f0,
+                                                             float f1) {
+  std::uint32_t u0 = __float_as_uint(f0);
+  std::uint32_t u1 = __float_as_uint(f1);
+  u0 += 0x7FFFU + ((u0 >> 16U) & 1U);
+  u1 += 0x7FFFU + ((u1 >> 16U) & 1U);
+  return __builtin_amdgcn_perm(u1, u0, 0x07060302U);
 }
 
 __device__ __forceinline__ void StoreSwizzled16Bf16(short* dst, uint4 lo,
@@ -2310,33 +2911,36 @@ __device__ __forceinline__ WmmaV16Bf16 LoadSwizzled16Bf16(const short* src) {
 __device__ __forceinline__ uint4 UnpackQ4Word8ToBf16(std::uint32_t word,
                                                      float scale,
                                                      float min_val) {
-  union {
-    short h[8];
-    uint4 u;
-  } out;
-#pragma unroll
-  for (unsigned int j = 0U; j < 8U; ++j) {
-    const float q = static_cast<float>((word >> (j * 4U)) & 0xFU);
-    out.h[j] = FloatToBf16Short(fmaf(scale, q, min_val));
-  }
-  return out.u;
+  const float v0 = fmaf(scale, static_cast<float>(word & 0xFU), min_val);
+  const float v1 =
+      fmaf(scale, static_cast<float>((word >> 4U) & 0xFU), min_val);
+  const float v2 =
+      fmaf(scale, static_cast<float>((word >> 8U) & 0xFU), min_val);
+  const float v3 =
+      fmaf(scale, static_cast<float>((word >> 12U) & 0xFU), min_val);
+  const float v4 =
+      fmaf(scale, static_cast<float>((word >> 16U) & 0xFU), min_val);
+  const float v5 =
+      fmaf(scale, static_cast<float>((word >> 20U) & 0xFU), min_val);
+  const float v6 =
+      fmaf(scale, static_cast<float>((word >> 24U) & 0xFU), min_val);
+  const float v7 =
+      fmaf(scale, static_cast<float>((word >> 28U) & 0xFU), min_val);
+  return make_uint4(PackTwoFloatsToBf16(v0, v1), PackTwoFloatsToBf16(v2, v3),
+                    PackTwoFloatsToBf16(v4, v5), PackTwoFloatsToBf16(v6, v7));
 }
 
 __device__ __forceinline__ uint4 UnpackQ8TwoWords8ToBf16(std::uint32_t w0,
                                                          std::uint32_t w1,
                                                          float scale) {
-  union {
-    short h[8];
-    uint4 u;
-  } out;
-#pragma unroll
-  for (unsigned int j = 0U; j < 4U; ++j) {
-    const int q0 = static_cast<std::int8_t>((w0 >> (j * 8U)) & 0xFFU);
-    const int q1 = static_cast<std::int8_t>((w1 >> (j * 8U)) & 0xFFU);
-    out.h[j] = FloatToBf16Short(static_cast<float>(q0) * scale);
-    out.h[j + 4U] = FloatToBf16Short(static_cast<float>(q1) * scale);
-  }
-  return out.u;
+  auto s8 = [](std::uint32_t w, unsigned int sh) {
+    return static_cast<float>(static_cast<std::int8_t>((w >> sh) & 0xFFU));
+  };
+  return make_uint4(
+      PackTwoFloatsToBf16(s8(w0, 0U) * scale, s8(w0, 8U) * scale),
+      PackTwoFloatsToBf16(s8(w0, 16U) * scale, s8(w0, 24U) * scale),
+      PackTwoFloatsToBf16(s8(w1, 0U) * scale, s8(w1, 8U) * scale),
+      PackTwoFloatsToBf16(s8(w1, 16U) * scale, s8(w1, 24U) * scale));
 }
 
 // Fused split-scale Q4_1 / Q8_0 -> RDNA 3.5 BF16-WMMA prefill GEMM.
@@ -2579,7 +3183,7 @@ bool LaunchTextQkNormRoPE(float* query, float* key, float* value,
     return false;
   }
   const dim3 grid(num_heads, static_cast<unsigned int>(batch_size));
-  TextQkNormRoPEKernel<kThreads><<<grid, kThreads, 0, stream>>>(
+  TextQkNormRoPEKernel<kThreads, float><<<grid, kThreads, 0, stream>>>(
       query, key, value, query_weight, key_weight, batch_size, num_heads,
       num_key_value_heads, head_dim, start_position, rope_theta, epsilon,
       key_cache, value_cache, layer_index, max_context);
@@ -2599,10 +3203,11 @@ bool LaunchTextQkNormRoPEIndirectPos(
       head_dim % 2U != 0U || (key_cache != nullptr && value_cache == nullptr)) {
     return false;
   }
-  TextQkNormRoPEIndirectPosKernel<kThreads><<<num_heads, kThreads, 0, stream>>>(
-      query, key, value, query_weight, key_weight, num_heads,
-      num_key_value_heads, head_dim, device_position, rope_theta, epsilon,
-      key_cache, value_cache, layer_index, max_context);
+  TextQkNormRoPEIndirectPosKernel<kThreads, float>
+      <<<num_heads, kThreads, 0, stream>>>(
+          query, key, value, query_weight, key_weight, num_heads,
+          num_key_value_heads, head_dim, device_position, rope_theta, epsilon,
+          key_cache, value_cache, layer_index, max_context);
   return true;
 }
 
@@ -2626,10 +3231,88 @@ bool LaunchTextQkNormRoPEBatched(
     }
   }
   const dim3 grid(num_heads, slot_args.slots);
-  TextQkNormRoPEBatchedKernel<kThreads><<<grid, kThreads, 0, stream>>>(
-      query, key, value, query_weight, key_weight, num_heads,
-      num_key_value_heads, head_dim, rope_theta, epsilon, slot_args,
-      layer_index);
+  TextQkNormRoPEBatchedKernel<kThreads, float, TextSlotAttentionArgs>
+      <<<grid, kThreads, 0, stream>>>(query, key, value, query_weight,
+                                      key_weight, num_heads,
+                                      num_key_value_heads, head_dim, rope_theta,
+                                      epsilon, slot_args, layer_index);
+  return true;
+}
+
+bool LaunchTextQkNormRoPEBf16Kv(
+    float* query, float* key, float* value, const float* query_weight,
+    const float* key_weight, std::size_t batch_size, std::uint32_t num_heads,
+    std::uint32_t num_key_value_heads, std::uint32_t head_dim,
+    std::uint32_t start_position, float rope_theta, float epsilon,
+    void* key_cache_bfloat16, void* value_cache_bfloat16,
+    std::uint32_t layer_index, std::uint32_t max_context, hipStream_t stream) {
+  constexpr std::uint32_t kThreads = 128;
+  if (batch_size == 0U || num_heads == 0U || num_key_value_heads == 0U ||
+      head_dim == 0U || head_dim > kThreads || head_dim % 2U != 0U ||
+      (key_cache_bfloat16 != nullptr &&
+       (value_cache_bfloat16 == nullptr ||
+        start_position + batch_size > max_context))) {
+    return false;
+  }
+  const dim3 grid(num_heads, static_cast<unsigned int>(batch_size));
+  TextQkNormRoPEKernel<kThreads, hip_bfloat16><<<grid, kThreads, 0, stream>>>(
+      query, key, value, query_weight, key_weight, batch_size, num_heads,
+      num_key_value_heads, head_dim, start_position, rope_theta, epsilon,
+      static_cast<hip_bfloat16*>(key_cache_bfloat16),
+      static_cast<hip_bfloat16*>(value_cache_bfloat16), layer_index,
+      max_context);
+  return true;
+}
+
+bool LaunchTextQkNormRoPEIndirectPosBf16Kv(
+    float* query, float* key, float* value, const float* query_weight,
+    const float* key_weight, std::uint32_t num_heads,
+    std::uint32_t num_key_value_heads, std::uint32_t head_dim,
+    const std::uint32_t* device_position, float rope_theta, float epsilon,
+    void* key_cache_bfloat16, void* value_cache_bfloat16,
+    std::uint32_t layer_index, std::uint32_t max_context, hipStream_t stream) {
+  constexpr std::uint32_t kThreads = 128;
+  if (device_position == nullptr || num_heads == 0U ||
+      num_key_value_heads == 0U || head_dim == 0U || head_dim > kThreads ||
+      head_dim % 2U != 0U ||
+      (key_cache_bfloat16 != nullptr && value_cache_bfloat16 == nullptr)) {
+    return false;
+  }
+  TextQkNormRoPEIndirectPosKernel<kThreads, hip_bfloat16>
+      <<<num_heads, kThreads, 0, stream>>>(
+          query, key, value, query_weight, key_weight, num_heads,
+          num_key_value_heads, head_dim, device_position, rope_theta, epsilon,
+          static_cast<hip_bfloat16*>(key_cache_bfloat16),
+          static_cast<hip_bfloat16*>(value_cache_bfloat16), layer_index,
+          max_context);
+  return true;
+}
+
+bool LaunchTextQkNormRoPEBatchedBf16Kv(
+    float* query, float* key, float* value, const float* query_weight,
+    const float* key_weight, std::uint32_t num_heads,
+    std::uint32_t num_key_value_heads, std::uint32_t head_dim, float rope_theta,
+    float epsilon, const TextSlotAttentionBf16Args& slot_args,
+    std::uint32_t layer_index, hipStream_t stream) {
+  constexpr std::uint32_t kThreads = 128;
+  if (slot_args.slots == 0U || slot_args.slots > kTextMaxBatchSlots ||
+      num_heads == 0U || num_key_value_heads == 0U || head_dim == 0U ||
+      head_dim > kThreads || head_dim % 2U != 0U) {
+    return false;
+  }
+  for (std::uint32_t slot = 0U; slot < slot_args.slots; ++slot) {
+    if (slot_args.positions[slot] >= slot_args.capacities[slot] ||
+        (slot_args.key_caches[slot] != nullptr &&
+         slot_args.value_caches[slot] == nullptr)) {
+      return false;
+    }
+  }
+  const dim3 grid(num_heads, slot_args.slots);
+  TextQkNormRoPEBatchedKernel<kThreads, hip_bfloat16, TextSlotAttentionBf16Args>
+      <<<grid, kThreads, 0, stream>>>(query, key, value, query_weight,
+                                      key_weight, num_heads,
+                                      num_key_value_heads, head_dim, rope_theta,
+                                      epsilon, slot_args, layer_index);
   return true;
 }
 
@@ -2801,6 +3484,90 @@ bool LaunchTextAttentionBatched(
   }
   const dim3 grid(num_heads, slot_args.slots);
   TextAttentionBatchedKernel<<<
+      grid, kDecodeAttentionThreads,
+      static_cast<std::size_t>(max_sequence) * sizeof(float), stream>>>(
+      query, out_context, static_cast<hip_bfloat16*>(out_context_bfloat16),
+      slot_args, layer_index, max_sequence, num_heads, num_key_value_heads,
+      head_dim);
+  return true;
+}
+
+void LaunchTextBatchedAttentionBf16Kv(
+    const float* query, const void* key_cache_bfloat16,
+    const void* value_cache_bfloat16, float* out_context,
+    void* out_context_bfloat16, std::uint32_t layer_index,
+    std::uint32_t start_position, std::size_t tokens, std::uint32_t max_context,
+    std::uint32_t num_heads, std::uint32_t num_key_value_heads,
+    std::uint32_t head_dim, hipStream_t stream) {
+  if (tokens == 0U || num_heads == 0U || num_key_value_heads == 0U ||
+      head_dim == 0U || head_dim % 4U != 0U ||
+      head_dim > kDecodeAttentionThreads ||
+      num_heads % num_key_value_heads != 0U) {
+    return;
+  }
+  const dim3 grid(num_heads, static_cast<unsigned int>(tokens));
+  const std::size_t sequence =
+      static_cast<std::size_t>(start_position) + tokens;
+  TextBatchedAttentionBf16KvKernel<<<grid, kDecodeAttentionThreads,
+                                     sequence * sizeof(float), stream>>>(
+      query, static_cast<const hip_bfloat16*>(key_cache_bfloat16),
+      static_cast<const hip_bfloat16*>(value_cache_bfloat16), out_context,
+      static_cast<hip_bfloat16*>(out_context_bfloat16), layer_index,
+      start_position, tokens, max_context, num_heads, num_key_value_heads,
+      head_dim);
+}
+
+bool LaunchTextDecodeAttentionIndirectPosBf16Kv(
+    const float* query, const void* key_cache_bfloat16,
+    const void* value_cache_bfloat16, float* out_context,
+    void* out_context_bfloat16, std::uint32_t layer_index,
+    const std::uint32_t* device_position, std::uint32_t max_context,
+    std::uint32_t shared_capacity, std::uint32_t num_heads,
+    std::uint32_t num_key_value_heads, std::uint32_t head_dim,
+    hipStream_t stream) {
+  if (query == nullptr || key_cache_bfloat16 == nullptr ||
+      value_cache_bfloat16 == nullptr || out_context == nullptr ||
+      device_position == nullptr || num_heads == 0U ||
+      num_key_value_heads == 0U || head_dim == 0U || head_dim % 4U != 0U ||
+      head_dim > kDecodeAttentionThreads ||
+      num_heads % num_key_value_heads != 0U || shared_capacity == 0U ||
+      shared_capacity > kMaxAttentionSharedTokens) {
+    return false;
+  }
+  TextDecodeAttentionIndirectPosBf16KvKernel<<<
+      num_heads, kDecodeAttentionThreads,
+      static_cast<std::size_t>(shared_capacity) * sizeof(float), stream>>>(
+      query, static_cast<const hip_bfloat16*>(key_cache_bfloat16),
+      static_cast<const hip_bfloat16*>(value_cache_bfloat16), out_context,
+      static_cast<hip_bfloat16*>(out_context_bfloat16), layer_index,
+      device_position, max_context, shared_capacity, num_heads,
+      num_key_value_heads, head_dim);
+  return true;
+}
+
+bool LaunchTextAttentionBatchedBf16Kv(
+    const float* query, float* out_context, void* out_context_bfloat16,
+    const TextSlotAttentionBf16Args& slot_args, std::uint32_t layer_index,
+    std::uint32_t num_heads, std::uint32_t num_key_value_heads,
+    std::uint32_t head_dim, std::uint32_t max_sequence, hipStream_t stream) {
+  if (query == nullptr || out_context == nullptr || slot_args.slots == 0U ||
+      slot_args.slots > kTextMaxBatchSlots || num_heads == 0U ||
+      num_key_value_heads == 0U || head_dim == 0U || head_dim % 4U != 0U ||
+      head_dim > kDecodeAttentionThreads ||
+      num_heads % num_key_value_heads != 0U || max_sequence == 0U ||
+      max_sequence > kMaxAttentionSharedTokens) {
+    return false;
+  }
+  for (std::uint32_t slot = 0U; slot < slot_args.slots; ++slot) {
+    if (slot_args.key_caches[slot] == nullptr ||
+        slot_args.value_caches[slot] == nullptr ||
+        slot_args.positions[slot] >= slot_args.capacities[slot] ||
+        slot_args.positions[slot] >= max_sequence) {
+      return false;
+    }
+  }
+  const dim3 grid(num_heads, slot_args.slots);
+  TextAttentionBatchedBf16KvKernel<<<
       grid, kDecodeAttentionThreads,
       static_cast<std::size_t>(max_sequence) * sizeof(float), stream>>>(
       query, out_context, static_cast<hip_bfloat16*>(out_context_bfloat16),
@@ -3115,15 +3882,24 @@ bool LaunchTextQ8_0DecodeGemvBatched(const TextQ8_0GemvTensor* tensors,
   if (batch == 1U) {
     const std::size_t shared_bytes = (columns / 8U) * sizeof(Vec16);
     if (shared_bytes <= kMaxSharedBytes) {
-      constexpr std::uint64_t kRowsPerBlock = kQuantB1WavesPerBlock * 2U;
-      const unsigned int b1_blocks = static_cast<unsigned int>(
-          (total_rows + kRowsPerBlock - 1U) / kRowsPerBlock);
-      TextQ8_0DecodeGemvKernel<<<b1_blocks, kQuantB1BlockThreads, shared_bytes,
-                                 stream>>>(packed, in_bf16, halves_u32);
+      if (total_rows <= 2048U) {
+        constexpr std::uint64_t kRowsPerBlock = 8U;
+        const unsigned int b1_blocks = static_cast<unsigned int>(
+            (total_rows + kRowsPerBlock - 1U) / kRowsPerBlock);
+        TextQ8_0DecodeGemvKernel<4U><<<b1_blocks, 128U, shared_bytes, stream>>>(
+            packed, in_bf16, halves_u32);
+      } else {
+        constexpr std::uint64_t kRowsPerBlock = kQuantB1WavesPerBlock * 2U;
+        const unsigned int b1_blocks = static_cast<unsigned int>(
+            (total_rows + kRowsPerBlock - 1U) / kRowsPerBlock);
+        TextQ8_0DecodeGemvKernel<kQuantB1WavesPerBlock>
+            <<<b1_blocks, kQuantB1BlockThreads, shared_bytes, stream>>>(
+                packed, in_bf16, halves_u32);
+      }
       return true;
     }
     const std::size_t tiled_bytes = kQuantTileVecs * sizeof(Vec16);
-    TextQ8_0DecodeGemvBatchedKernel<1U, 4U>
+    TextQ8_0DecodeGemvBatchedKernel<1U, 2U>
         <<<blocks, kQuantBlockThreads, tiled_bytes, stream>>>(packed, in_bf16,
                                                               halves_u32);
     return true;
@@ -3131,27 +3907,27 @@ bool LaunchTextQ8_0DecodeGemvBatched(const TextQ8_0GemvTensor* tensors,
   const std::size_t shared_bytes = batch * kQuantTileVecs * sizeof(Vec16);
   switch (batch) {
     case 2U:
-      TextQ8_0DecodeGemvBatchedKernel<2U, 4U>
+      TextQ8_0DecodeGemvBatchedKernel<2U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               packed, in_bf16, halves_u32);
       return true;
     case 3U:
-      TextQ8_0DecodeGemvBatchedKernel<3U, 4U>
+      TextQ8_0DecodeGemvBatchedKernel<3U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               packed, in_bf16, halves_u32);
       return true;
     case 4U:
-      TextQ8_0DecodeGemvBatchedKernel<4U, 4U>
+      TextQ8_0DecodeGemvBatchedKernel<4U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               packed, in_bf16, halves_u32);
       return true;
     case 5U:
-      TextQ8_0DecodeGemvBatchedKernel<5U, 4U>
+      TextQ8_0DecodeGemvBatchedKernel<5U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               packed, in_bf16, halves_u32);
       return true;
     case 6U:
-      TextQ8_0DecodeGemvBatchedKernel<6U, 4U>
+      TextQ8_0DecodeGemvBatchedKernel<6U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               packed, in_bf16, halves_u32);
       return true;
@@ -3218,16 +3994,25 @@ bool LaunchTextQ4_1DecodeGemvBatched(const TextQ4_1GemvTensor* tensors,
     const std::size_t shared_bytes = ((groups_per_row * 4U) * sizeof(Vec16)) +
                                      (groups_per_row * sizeof(float));
     if (shared_bytes <= kMaxSharedBytes) {
-      constexpr std::uint64_t kRowsPerBlock = kQuantB1WavesPerBlock * 2U;
-      const unsigned int b1_blocks = static_cast<unsigned int>(
-          (total_rows + kRowsPerBlock - 1U) / kRowsPerBlock);
-      TextQ4_1DecodeGemvKernel<<<b1_blocks, kQuantB1BlockThreads, shared_bytes,
-                                 stream>>>(packed, in_bf16, groups_u32);
+      if (total_rows <= 2048U) {
+        constexpr std::uint64_t kRowsPerBlock = 8U;
+        const unsigned int b1_blocks = static_cast<unsigned int>(
+            (total_rows + kRowsPerBlock - 1U) / kRowsPerBlock);
+        TextQ4_1DecodeGemvKernel<4U><<<b1_blocks, 128U, shared_bytes, stream>>>(
+            packed, in_bf16, groups_u32);
+      } else {
+        constexpr std::uint64_t kRowsPerBlock = kQuantB1WavesPerBlock * 2U;
+        const unsigned int b1_blocks = static_cast<unsigned int>(
+            (total_rows + kRowsPerBlock - 1U) / kRowsPerBlock);
+        TextQ4_1DecodeGemvKernel<kQuantB1WavesPerBlock>
+            <<<b1_blocks, kQuantB1BlockThreads, shared_bytes, stream>>>(
+                packed, in_bf16, groups_u32);
+      }
       return true;
     }
     const std::size_t tiled_bytes =
         (kQuantTileVecs * sizeof(Vec16)) + (kQuantTileGroups * sizeof(float));
-    TextQ4_1DecodeGemvBatchedKernel<1U, 4U>
+    TextQ4_1DecodeGemvBatchedKernel<1U, 2U>
         <<<blocks, kQuantBlockThreads, tiled_bytes, stream>>>(packed, in_bf16,
                                                               groups_u32);
     return true;
@@ -3236,27 +4021,27 @@ bool LaunchTextQ4_1DecodeGemvBatched(const TextQ4_1GemvTensor* tensors,
                                    (batch * kQuantTileGroups * sizeof(float));
   switch (batch) {
     case 2U:
-      TextQ4_1DecodeGemvBatchedKernel<2U, 4U>
+      TextQ4_1DecodeGemvBatchedKernel<2U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               packed, in_bf16, groups_u32);
       return true;
     case 3U:
-      TextQ4_1DecodeGemvBatchedKernel<3U, 4U>
+      TextQ4_1DecodeGemvBatchedKernel<3U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               packed, in_bf16, groups_u32);
       return true;
     case 4U:
-      TextQ4_1DecodeGemvBatchedKernel<4U, 4U>
+      TextQ4_1DecodeGemvBatchedKernel<4U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               packed, in_bf16, groups_u32);
       return true;
     case 5U:
-      TextQ4_1DecodeGemvBatchedKernel<5U, 4U>
+      TextQ4_1DecodeGemvBatchedKernel<5U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               packed, in_bf16, groups_u32);
       return true;
     case 6U:
-      TextQ4_1DecodeGemvBatchedKernel<6U, 4U>
+      TextQ4_1DecodeGemvBatchedKernel<6U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               packed, in_bf16, groups_u32);
       return true;
@@ -3315,7 +4100,7 @@ bool LaunchTextQ8_0DecodeSwiGluGemv(
       return true;
     }
     const std::size_t tiled_bytes = kQuantTileVecs * sizeof(Vec16);
-    TextQ8_0DecodeSwiGluBatchedKernel<1U, 4U>
+    TextQ8_0DecodeSwiGluBatchedKernel<1U, 2U>
         <<<blocks, kQuantBlockThreads, tiled_bytes, stream>>>(
             gq, gs, uq, us, in_bf16, out_bf16, rows_u32, halves_u32);
     return true;
@@ -3323,27 +4108,27 @@ bool LaunchTextQ8_0DecodeSwiGluGemv(
   const std::size_t shared_bytes = batch * kQuantTileVecs * sizeof(Vec16);
   switch (batch) {
     case 2U:
-      TextQ8_0DecodeSwiGluBatchedKernel<2U, 4U>
+      TextQ8_0DecodeSwiGluBatchedKernel<2U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               gq, gs, uq, us, in_bf16, out_bf16, rows_u32, halves_u32);
       return true;
     case 3U:
-      TextQ8_0DecodeSwiGluBatchedKernel<3U, 4U>
+      TextQ8_0DecodeSwiGluBatchedKernel<3U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               gq, gs, uq, us, in_bf16, out_bf16, rows_u32, halves_u32);
       return true;
     case 4U:
-      TextQ8_0DecodeSwiGluBatchedKernel<4U, 4U>
+      TextQ8_0DecodeSwiGluBatchedKernel<4U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               gq, gs, uq, us, in_bf16, out_bf16, rows_u32, halves_u32);
       return true;
     case 5U:
-      TextQ8_0DecodeSwiGluBatchedKernel<5U, 4U>
+      TextQ8_0DecodeSwiGluBatchedKernel<5U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               gq, gs, uq, us, in_bf16, out_bf16, rows_u32, halves_u32);
       return true;
     case 6U:
-      TextQ8_0DecodeSwiGluBatchedKernel<6U, 4U>
+      TextQ8_0DecodeSwiGluBatchedKernel<6U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               gq, gs, uq, us, in_bf16, out_bf16, rows_u32, halves_u32);
       return true;
@@ -3407,7 +4192,7 @@ bool LaunchTextQ4_1DecodeSwiGluGemv(
     }
     const std::size_t tiled_bytes =
         (kQuantTileVecs * sizeof(Vec16)) + (kQuantTileGroups * sizeof(float));
-    TextQ4_1DecodeSwiGluBatchedKernel<1U, 4U>
+    TextQ4_1DecodeSwiGluBatchedKernel<1U, 2U>
         <<<blocks, kQuantBlockThreads, tiled_bytes, stream>>>(
             gq, gsm, uq, usm, in_bf16, out_bf16, rows_u32, groups_u32);
     return true;
@@ -3416,27 +4201,27 @@ bool LaunchTextQ4_1DecodeSwiGluGemv(
                                    (batch * kQuantTileGroups * sizeof(float));
   switch (batch) {
     case 2U:
-      TextQ4_1DecodeSwiGluBatchedKernel<2U, 4U>
+      TextQ4_1DecodeSwiGluBatchedKernel<2U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               gq, gsm, uq, usm, in_bf16, out_bf16, rows_u32, groups_u32);
       return true;
     case 3U:
-      TextQ4_1DecodeSwiGluBatchedKernel<3U, 4U>
+      TextQ4_1DecodeSwiGluBatchedKernel<3U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               gq, gsm, uq, usm, in_bf16, out_bf16, rows_u32, groups_u32);
       return true;
     case 4U:
-      TextQ4_1DecodeSwiGluBatchedKernel<4U, 4U>
+      TextQ4_1DecodeSwiGluBatchedKernel<4U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               gq, gsm, uq, usm, in_bf16, out_bf16, rows_u32, groups_u32);
       return true;
     case 5U:
-      TextQ4_1DecodeSwiGluBatchedKernel<5U, 4U>
+      TextQ4_1DecodeSwiGluBatchedKernel<5U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               gq, gsm, uq, usm, in_bf16, out_bf16, rows_u32, groups_u32);
       return true;
     case 6U:
-      TextQ4_1DecodeSwiGluBatchedKernel<6U, 4U>
+      TextQ4_1DecodeSwiGluBatchedKernel<6U, 2U>
           <<<blocks, kQuantBlockThreads, shared_bytes, stream>>>(
               gq, gsm, uq, usm, in_bf16, out_bf16, rows_u32, groups_u32);
       return true;
@@ -3466,14 +4251,17 @@ bool LaunchTextQ8_0PrefillGemm(const std::int8_t* qs, const void* scales_fp16,
   }
   const auto* q_vec = reinterpret_cast<const Vec16*>(qs);
   const auto* in_s = static_cast<const short*>(inputs_bfloat16);
-  const unsigned int grid_y = static_cast<unsigned int>((rows + 127U) / 128U);
-  if (batch <= 48U || rows <= 1024U) {
-    const dim3 grid(static_cast<unsigned int>((batch + 31U) / 32U), grid_y, 1U);
+  const std::size_t row_tiles = (rows + 127U) / 128U;
+  const std::size_t blocks_64 = row_tiles * ((batch + 63U) / 64U);
+  if (batch <= 48U || blocks_64 < 40U) {
+    const dim3 grid(static_cast<unsigned int>((batch + 31U) / 32U),
+                    static_cast<unsigned int>(row_tiles), 1U);
     TextQuantPrefillWmmaKernel<32, false, false>
         <<<grid, 256, 0, stream>>>(q_vec, scales_fp16, nullptr, nullptr, in_s,
                                    output, batch, rows, columns);
   } else {
-    const dim3 grid(static_cast<unsigned int>((batch + 63U) / 64U), grid_y, 1U);
+    const dim3 grid(static_cast<unsigned int>((batch + 63U) / 64U),
+                    static_cast<unsigned int>(row_tiles), 1U);
     TextQuantPrefillWmmaKernel<64, false, false>
         <<<grid, 256, 0, stream>>>(q_vec, scales_fp16, nullptr, nullptr, in_s,
                                    output, batch, rows, columns);
@@ -3493,14 +4281,17 @@ bool LaunchTextQ4_1PrefillGemm(const std::uint8_t* qs,
   }
   const auto* q_vec = reinterpret_cast<const Vec16*>(qs);
   const auto* in_s = static_cast<const short*>(inputs_bfloat16);
-  const unsigned int grid_y = static_cast<unsigned int>((rows + 127U) / 128U);
-  if (batch <= 48U || rows <= 1024U) {
-    const dim3 grid(static_cast<unsigned int>((batch + 31U) / 32U), grid_y, 1U);
+  const std::size_t row_tiles = (rows + 127U) / 128U;
+  const std::size_t blocks_64 = row_tiles * ((batch + 63U) / 64U);
+  if (batch <= 48U || blocks_64 < 40U) {
+    const dim3 grid(static_cast<unsigned int>((batch + 31U) / 32U),
+                    static_cast<unsigned int>(row_tiles), 1U);
     TextQuantPrefillWmmaKernel<32, true, false>
         <<<grid, 256, 0, stream>>>(q_vec, scales_mins_half2, nullptr, nullptr,
                                    in_s, output, batch, rows, columns);
   } else {
-    const dim3 grid(static_cast<unsigned int>((batch + 63U) / 64U), grid_y, 1U);
+    const dim3 grid(static_cast<unsigned int>((batch + 63U) / 64U),
+                    static_cast<unsigned int>(row_tiles), 1U);
     TextQuantPrefillWmmaKernel<64, true, false>
         <<<grid, 256, 0, stream>>>(q_vec, scales_mins_half2, nullptr, nullptr,
                                    in_s, output, batch, rows, columns);
@@ -3522,14 +4313,16 @@ bool LaunchTextQ8_0PrefillSwiGluGemm(
   const auto* gq = reinterpret_cast<const Vec16*>(gate_qs);
   const auto* uq = reinterpret_cast<const Vec16*>(up_qs);
   const auto* in_s = static_cast<const short*>(inputs_bfloat16);
-  const unsigned int grid_y = static_cast<unsigned int>((rows + 63U) / 64U);
+  const std::size_t row_tiles = (rows + 63U) / 64U;
   if (batch <= 48U) {
-    const dim3 grid(static_cast<unsigned int>((batch + 31U) / 32U), grid_y, 1U);
+    const dim3 grid(static_cast<unsigned int>((batch + 31U) / 32U),
+                    static_cast<unsigned int>(row_tiles), 1U);
     TextQuantPrefillWmmaKernel<32, false, true>
         <<<grid, 256, 0, stream>>>(gq, gate_scales_fp16, uq, up_scales_fp16,
                                    in_s, output_bfloat16, batch, rows, columns);
   } else {
-    const dim3 grid(static_cast<unsigned int>((batch + 63U) / 64U), grid_y, 1U);
+    const dim3 grid(static_cast<unsigned int>((batch + 63U) / 64U),
+                    static_cast<unsigned int>(row_tiles), 1U);
     TextQuantPrefillWmmaKernel<64, false, true>
         <<<grid, 256, 0, stream>>>(gq, gate_scales_fp16, uq, up_scales_fp16,
                                    in_s, output_bfloat16, batch, rows, columns);
@@ -3551,14 +4344,16 @@ bool LaunchTextQ4_1PrefillSwiGluGemm(
   const auto* gq = reinterpret_cast<const Vec16*>(gate_qs);
   const auto* uq = reinterpret_cast<const Vec16*>(up_qs);
   const auto* in_s = static_cast<const short*>(inputs_bfloat16);
-  const unsigned int grid_y = static_cast<unsigned int>((rows + 63U) / 64U);
+  const std::size_t row_tiles = (rows + 63U) / 64U;
   if (batch <= 48U) {
-    const dim3 grid(static_cast<unsigned int>((batch + 31U) / 32U), grid_y, 1U);
+    const dim3 grid(static_cast<unsigned int>((batch + 31U) / 32U),
+                    static_cast<unsigned int>(row_tiles), 1U);
     TextQuantPrefillWmmaKernel<32, true, true><<<grid, 256, 0, stream>>>(
         gq, gate_scales_mins_half2, uq, up_scales_mins_half2, in_s,
         output_bfloat16, batch, rows, columns);
   } else {
-    const dim3 grid(static_cast<unsigned int>((batch + 63U) / 64U), grid_y, 1U);
+    const dim3 grid(static_cast<unsigned int>((batch + 63U) / 64U),
+                    static_cast<unsigned int>(row_tiles), 1U);
     TextQuantPrefillWmmaKernel<64, true, true><<<grid, 256, 0, stream>>>(
         gq, gate_scales_mins_half2, uq, up_scales_mins_half2, in_s,
         output_bfloat16, batch, rows, columns);

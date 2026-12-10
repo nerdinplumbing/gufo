@@ -1063,6 +1063,238 @@ void CheckQuantizedPrefillWmma() {
                "(BN=32 & BN=64 bit-exact SwiGLU)\n";
 }
 
+void CheckBf16KvAttention() {
+  constexpr std::size_t kLayers = 3U, kTestLayer = 2U, kHeads = 4U,
+                        kKvHeads = 2U, kWidth = 128U;
+  constexpr std::uint32_t kCapacities[qwen3_asr_hip::kTextMaxBatchSlots] = {
+      16U, 32U, 48U, 80U, 96U, 112U, 128U, 160U};
+  constexpr std::uint32_t kPositions[qwen3_asr_hip::kTextMaxBatchSlots] = {
+      0U, 1U, 15U, 62U, 63U, 64U, 79U, 95U};
+  constexpr std::uint32_t kMaxSequence = 96U;
+
+  auto to_bf16 = [](float v) -> std::uint16_t {
+    const auto bits = std::bit_cast<std::uint32_t>(Bf16(v));
+    return static_cast<std::uint16_t>(bits >> 16U);
+  };
+
+  // 1. BF16-KV QK-norm/RoPE (prefill, indirect-pos, batched) must match FP32
+  //    bit-for-bit in Q/K/V and store lossless BF16 KV cache values.
+  constexpr float kRopeTheta = 1000000.0F;
+  constexpr float kEps = 1.0e-6F;
+  std::vector<float> q_norm_w(kWidth), k_norm_w(kWidth);
+  for (std::size_t d = 0U; d < kWidth; ++d) {
+    q_norm_w[d] = Bf16(0.75F + (static_cast<float>(d % 9U) * 0.0625F));
+    k_norm_w[d] = Bf16(0.5F + (static_cast<float>(d % 11U) * 0.0625F));
+  }
+  DeviceArray<float> d_qn(q_norm_w), d_kn(k_norm_w);
+  std::vector<float> q_in(qwen3_asr_hip::kTextMaxBatchSlots * kHeads * kWidth);
+  std::vector<float> k_in(qwen3_asr_hip::kTextMaxBatchSlots * kKvHeads *
+                          kWidth);
+  std::vector<float> v_in(qwen3_asr_hip::kTextMaxBatchSlots * kKvHeads *
+                          kWidth);
+  for (std::size_t i = 0U; i < q_in.size(); ++i) {
+    q_in[i] = static_cast<float>(static_cast<int>((i * 5U) % 19U) - 9) / 8.0F;
+  }
+  for (std::size_t i = 0U; i < k_in.size(); ++i) {
+    k_in[i] = static_cast<float>(static_cast<int>((i * 7U) % 23U) - 11) / 8.0F;
+    v_in[i] = static_cast<float>(static_cast<int>((i * 3U) % 17U) - 8) / 8.0F;
+  }
+
+  DeviceArray<std::uint32_t> d_pos{std::vector<std::uint32_t>(1U)};
+  std::vector<std::unique_ptr<DeviceArray<std::uint16_t>>> rope_k_bf16;
+  std::vector<std::unique_ptr<DeviceArray<std::uint16_t>>> rope_v_bf16;
+  qwen3_asr_hip::TextSlotAttentionBf16Args rope_args{};
+  rope_args.slots =
+      static_cast<std::uint32_t>(qwen3_asr_hip::kTextMaxBatchSlots);
+  std::vector<std::vector<std::uint16_t>> ref_k_bf16(
+      qwen3_asr_hip::kTextMaxBatchSlots);
+  std::vector<std::vector<std::uint16_t>> ref_v_bf16(
+      qwen3_asr_hip::kTextMaxBatchSlots);
+  std::vector<float> ref_q_all(q_in.size());
+
+  for (std::size_t s = 0U; s < qwen3_asr_hip::kTextMaxBatchSlots; ++s) {
+    const std::size_t cap = kCapacities[s];
+    const std::size_t elems = kLayers * kKvHeads * cap * kWidth;
+    const std::vector<float> q_slice(
+        q_in.begin() + (s * kHeads * kWidth),
+        q_in.begin() + ((s + 1U) * kHeads * kWidth));
+    const std::vector<float> k_slice(
+        k_in.begin() + (s * kKvHeads * kWidth),
+        k_in.begin() + ((s + 1U) * kKvHeads * kWidth));
+    const std::vector<float> v_slice(
+        v_in.begin() + (s * kKvHeads * kWidth),
+        v_in.begin() + ((s + 1U) * kKvHeads * kWidth));
+
+    DeviceArray<float> dq_fp32(q_slice), dk_fp32(k_slice), dv_fp32(v_slice);
+    DeviceArray<float> dkc_fp32(std::vector<float>(elems, -7.25F));
+    DeviceArray<float> dvc_fp32(std::vector<float>(elems, 3.5F));
+    Check(qwen3_asr_hip::LaunchTextQkNormRoPE(
+              dq_fp32.data, dk_fp32.data, dv_fp32.data, d_qn.data, d_kn.data,
+              1U, kHeads, kKvHeads, kWidth, kPositions[s], kRopeTheta, kEps,
+              dkc_fp32.data, dvc_fp32.data,
+              static_cast<std::uint32_t>(kTestLayer),
+              static_cast<std::uint32_t>(cap), nullptr),
+          "fp32 reference qk-norm rope");
+    const auto rq = dq_fp32.Read();
+    const auto rk = dk_fp32.Read();
+    const auto rv = dv_fp32.Read();
+    const auto rkc = dkc_fp32.Read();
+    const auto rvc = dvc_fp32.Read();
+    std::copy(rq.begin(), rq.end(), ref_q_all.begin() + (s * kHeads * kWidth));
+
+    std::vector<std::uint16_t> init_k(elems, to_bf16(-7.25F));
+    std::vector<std::uint16_t> init_v(elems, to_bf16(3.5F));
+    DeviceArray<float> dq_bf(q_slice), dk_bf(k_slice), dv_bf(v_slice);
+    DeviceArray<std::uint16_t> dkc_bf(init_k), dvc_bf(init_v);
+    Check(qwen3_asr_hip::LaunchTextQkNormRoPEBf16Kv(
+              dq_bf.data, dk_bf.data, dv_bf.data, d_qn.data, d_kn.data, 1U,
+              kHeads, kKvHeads, kWidth, kPositions[s], kRopeTheta, kEps,
+              dkc_bf.data, dvc_bf.data, static_cast<std::uint32_t>(kTestLayer),
+              static_cast<std::uint32_t>(cap), nullptr),
+          "bf16-kv qk-norm rope");
+    Check(dq_bf.Read() == rq && dk_bf.Read() == rk && dv_bf.Read() == rv,
+          "bf16-kv qk-norm rope Q/K/V must match FP32 bit-for-bit");
+    ref_k_bf16[s] = dkc_bf.Read();
+    ref_v_bf16[s] = dvc_bf.Read();
+    for (std::size_t i = 0U; i < elems; ++i) {
+      Check(ref_k_bf16[s][i] == to_bf16(rkc[i]) &&
+                ref_v_bf16[s][i] == to_bf16(rvc[i]),
+            "bf16-kv cache write must be lossless");
+    }
+
+    Check(hipMemcpy(d_pos.data, &kPositions[s], sizeof(std::uint32_t),
+                    hipMemcpyHostToDevice) == hipSuccess,
+          "upload bf16-kv position");
+    DeviceArray<float> dq_ind(q_slice), dk_ind(k_slice), dv_ind(v_slice);
+    DeviceArray<std::uint16_t> dkc_ind(init_k), dvc_ind(init_v);
+    Check(
+        qwen3_asr_hip::LaunchTextQkNormRoPEIndirectPosBf16Kv(
+            dq_ind.data, dk_ind.data, dv_ind.data, d_qn.data, d_kn.data, kHeads,
+            kKvHeads, kWidth, d_pos.data, kRopeTheta, kEps, dkc_ind.data,
+            dvc_ind.data, static_cast<std::uint32_t>(kTestLayer),
+            static_cast<std::uint32_t>(cap), nullptr),
+        "bf16-kv indirect qk-norm rope");
+    Check(dq_ind.Read() == rq && dk_ind.Read() == rk && dv_ind.Read() == rv &&
+              dkc_ind.Read() == ref_k_bf16[s] &&
+              dvc_ind.Read() == ref_v_bf16[s],
+          "bf16-kv indirect qk-norm rope must be bit-identical");
+
+    rope_k_bf16.push_back(std::make_unique<DeviceArray<std::uint16_t>>(init_k));
+    rope_v_bf16.push_back(std::make_unique<DeviceArray<std::uint16_t>>(init_v));
+    rope_args.key_caches[s] = rope_k_bf16.back()->data;
+    rope_args.value_caches[s] = rope_v_bf16.back()->data;
+    rope_args.positions[s] = kPositions[s];
+    rope_args.capacities[s] = static_cast<std::uint32_t>(cap);
+  }
+
+  DeviceArray<float> dq_b(q_in), dk_b(k_in), dv_b(v_in);
+  Check(qwen3_asr_hip::LaunchTextQkNormRoPEBatchedBf16Kv(
+            dq_b.data, dk_b.data, dv_b.data, d_qn.data, d_kn.data, kHeads,
+            kKvHeads, kWidth, kRopeTheta, kEps, rope_args,
+            static_cast<std::uint32_t>(kTestLayer), nullptr),
+        "bf16-kv batched qk-norm rope");
+  Check(dq_b.Read() == ref_q_all,
+        "bf16-kv batched qk-norm rope Q must be bit-identical");
+  for (std::size_t s = 0U; s < qwen3_asr_hip::kTextMaxBatchSlots; ++s) {
+    Check(rope_k_bf16[s]->Read() == ref_k_bf16[s] &&
+              rope_v_bf16[s]->Read() == ref_v_bf16[s],
+          "bf16-kv batched KV writes must be bit-identical per slot");
+  }
+
+  // 2. BF16-KV prefill, indirect-pos, and batched decode attention must be
+  //    bit-identical across all 8 slots and match FP32 eager attention tightly.
+  std::vector<float> q_all(qwen3_asr_hip::kTextMaxBatchSlots * kHeads * kWidth);
+  for (std::size_t i = 0U; i < q_all.size(); ++i) {
+    q_all[i] =
+        Bf16(static_cast<float>(static_cast<int>((i * 7U) % 13U) - 6) / 8.0F);
+  }
+  DeviceArray<float> d_q(q_all);
+  std::vector<std::unique_ptr<DeviceArray<std::uint16_t>>> bf16_k_caches;
+  std::vector<std::unique_ptr<DeviceArray<std::uint16_t>>> bf16_v_caches;
+  qwen3_asr_hip::TextSlotAttentionBf16Args attn_args{};
+  attn_args.slots =
+      static_cast<std::uint32_t>(qwen3_asr_hip::kTextMaxBatchSlots);
+  std::vector<std::uint16_t> expected_bf16(q_all.size());
+  DeviceArray<float> fp32_ctx{std::vector<float>(kHeads * kWidth)};
+  DeviceArray<float> bf16_ctx{std::vector<float>(kHeads * kWidth)};
+  DeviceArray<std::uint16_t> bf16_out{
+      std::vector<std::uint16_t>(kHeads * kWidth)};
+  DeviceArray<std::uint16_t> ind_out{
+      std::vector<std::uint16_t>(kHeads * kWidth)};
+
+  for (std::size_t s = 0U; s < qwen3_asr_hip::kTextMaxBatchSlots; ++s) {
+    const std::size_t cap = kCapacities[s];
+    const std::size_t elems = kLayers * kKvHeads * cap * kWidth;
+    std::vector<float> k_fp32(elems), v_fp32(elems);
+    std::vector<std::uint16_t> k_bf(elems), v_bf(elems);
+    for (std::size_t i = 0U; i < elems; ++i) {
+      k_fp32[i] =
+          Bf16(static_cast<float>(
+                   static_cast<int>(((i + (s * 97U)) * 11U) % 17U) - 8) /
+               16.0F);
+      v_fp32[i] =
+          Bf16(static_cast<float>(
+                   static_cast<int>(((i + (s * 53U)) * 13U) % 19U) - 9) /
+               16.0F);
+      k_bf[i] = to_bf16(k_fp32[i]);
+      v_bf[i] = to_bf16(v_fp32[i]);
+    }
+    DeviceArray<float> d_k32(k_fp32), d_v32(v_fp32);
+    bf16_k_caches.push_back(std::make_unique<DeviceArray<std::uint16_t>>(k_bf));
+    bf16_v_caches.push_back(std::make_unique<DeviceArray<std::uint16_t>>(v_bf));
+    attn_args.key_caches[s] = bf16_k_caches.back()->data;
+    attn_args.value_caches[s] = bf16_v_caches.back()->data;
+    attn_args.positions[s] = kPositions[s];
+    attn_args.capacities[s] = static_cast<std::uint32_t>(cap);
+
+    const float* q_slot = d_q.data + (s * kHeads * kWidth);
+    qwen3_asr_hip::LaunchTextBatchedAttention(
+        q_slot, d_k32.data, d_v32.data, fp32_ctx.data, nullptr,
+        static_cast<std::uint32_t>(kTestLayer), kPositions[s], 1U,
+        static_cast<std::uint32_t>(cap), kHeads, kKvHeads, kWidth, nullptr);
+    qwen3_asr_hip::LaunchTextBatchedAttentionBf16Kv(
+        q_slot, attn_args.key_caches[s], attn_args.value_caches[s],
+        bf16_ctx.data, bf16_out.data, static_cast<std::uint32_t>(kTestLayer),
+        kPositions[s], 1U, static_cast<std::uint32_t>(cap), kHeads, kKvHeads,
+        kWidth, nullptr);
+    const auto got_f32 = bf16_ctx.Read();
+    const auto ref_f32 = fp32_ctx.Read();
+    const Quality qm = Compare(got_f32, ref_f32);
+    Check(qm.maximum_error <= 1.0e-5F,
+          "bf16-kv 8-wave attention diverged from FP32 reference");
+
+    const auto slot_bf16 = bf16_out.Read();
+    std::copy(slot_bf16.begin(), slot_bf16.end(),
+              expected_bf16.begin() + (s * kHeads * kWidth));
+
+    Check(hipMemcpy(d_pos.data, &kPositions[s], sizeof(std::uint32_t),
+                    hipMemcpyHostToDevice) == hipSuccess,
+          "upload bf16-kv attn position");
+    Check(
+        qwen3_asr_hip::LaunchTextDecodeAttentionIndirectPosBf16Kv(
+            q_slot, attn_args.key_caches[s], attn_args.value_caches[s],
+            bf16_ctx.data, ind_out.data, static_cast<std::uint32_t>(kTestLayer),
+            d_pos.data, static_cast<std::uint32_t>(cap), 128U, kHeads, kKvHeads,
+            kWidth, nullptr),
+        "bf16-kv indirect decode attention");
+    Check(ind_out.Read() == slot_bf16,
+          "bf16-kv indirect attention must match batched-prefill bit-for-bit");
+  }
+
+  DeviceArray<float> batch_ctx{std::vector<float>(q_all.size())};
+  DeviceArray<std::uint16_t> batch_out{
+      std::vector<std::uint16_t>(q_all.size())};
+  Check(qwen3_asr_hip::LaunchTextAttentionBatchedBf16Kv(
+            d_q.data, batch_ctx.data, batch_out.data, attn_args,
+            static_cast<std::uint32_t>(kTestLayer), kHeads, kKvHeads, kWidth,
+            kMaxSequence, nullptr),
+        "bf16-kv batched decode attention");
+  Check(batch_out.Read() == expected_bf16,
+        "bf16-kv batched decode attention must be bit-identical across B=1..8");
+  std::cout << "PASS lossless BF16 KV cache QK-norm/RoPE & 8-wave attention "
+               "(B=1..8 bit-exact, FP32-matched)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1071,6 +1303,7 @@ int main() {
   CheckBatchedOps();
   CheckQuantizedDecodeOps();
   CheckQuantizedPrefillWmma();
+  CheckBf16KvAttention();
   const char* configured_model = std::getenv("QWEN3_ASR_MODEL_ROOT");
   const std::filesystem::path model_root =
       configured_model != nullptr ? configured_model

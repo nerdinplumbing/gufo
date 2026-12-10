@@ -316,6 +316,8 @@ struct ExtraSlotCache {
   std::size_t capacity{0U};
   DeviceBuffer<float> key_cache;
   DeviceBuffer<float> value_cache;
+  DeviceBuffer<hip_bfloat16> key_cache_bf16;
+  DeviceBuffer<hip_bfloat16> value_cache_bf16;
 };
 
 }  // namespace
@@ -342,14 +344,30 @@ struct TextDecoderHipRuntime::Impl {
                                   model.config.text.intermediate_size)),
         gemv_input(std::max(model.config.text.hidden_size,
                             model.config.text.intermediate_size)),
-        key_cache(
-            static_cast<std::size_t>(model.config.text.num_hidden_layers) *
-            model.config.text.num_key_value_heads * token_capacity *
-            model.config.text.head_dim),
-        value_cache(
-            static_cast<std::size_t>(model.config.text.num_hidden_layers) *
-            model.config.text.num_key_value_heads * token_capacity *
-            model.config.text.head_dim),
+        key_cache(quant == TextDecodeQuantMode::kBf16
+                      ? static_cast<std::size_t>(
+                            model.config.text.num_hidden_layers) *
+                            model.config.text.num_key_value_heads *
+                            token_capacity * model.config.text.head_dim
+                      : 0U),
+        value_cache(quant == TextDecodeQuantMode::kBf16
+                        ? static_cast<std::size_t>(
+                              model.config.text.num_hidden_layers) *
+                              model.config.text.num_key_value_heads *
+                              token_capacity * model.config.text.head_dim
+                        : 0U),
+        key_cache_bf16(quant != TextDecodeQuantMode::kBf16
+                           ? static_cast<std::size_t>(
+                                 model.config.text.num_hidden_layers) *
+                                 model.config.text.num_key_value_heads *
+                                 token_capacity * model.config.text.head_dim
+                           : 0U),
+        value_cache_bf16(quant != TextDecodeQuantMode::kBf16
+                             ? static_cast<std::size_t>(
+                                   model.config.text.num_hidden_layers) *
+                                   model.config.text.num_key_value_heads *
+                                   token_capacity * model.config.text.head_dim
+                             : 0U),
         logits(model.config.text.vocab_size),
         argmax_scratch(TextArgmaxScratchElements()),
         token_ids(token_capacity),
@@ -838,10 +856,17 @@ struct TextDecoderHipRuntime::Impl {
     const std::size_t kv_elements =
         static_cast<std::size_t>(config.num_hidden_layers) *
         config.num_key_value_heads * target * config.head_dim;
-    DeviceBuffer<float> new_key(kv_elements);
-    DeviceBuffer<float> new_value(kv_elements);
-    extra.key_cache = std::move(new_key);
-    extra.value_cache = std::move(new_value);
+    if (UseBf16Kv()) {
+      DeviceBuffer<hip_bfloat16> new_key(kv_elements);
+      DeviceBuffer<hip_bfloat16> new_value(kv_elements);
+      extra.key_cache_bf16 = std::move(new_key);
+      extra.value_cache_bf16 = std::move(new_value);
+    } else {
+      DeviceBuffer<float> new_key(kv_elements);
+      DeviceBuffer<float> new_value(kv_elements);
+      extra.key_cache = std::move(new_key);
+      extra.value_cache = std::move(new_value);
+    }
     extra.capacity = target;
   }
 
@@ -871,29 +896,57 @@ struct TextDecoderHipRuntime::Impl {
         static_cast<std::size_t>(config.num_hidden_layers) *
         config.num_key_value_heads;
     const std::size_t kv_elements = rows * new_cap * config.head_dim;
-    DeviceBuffer<float> new_key(kv_elements);
-    DeviceBuffer<float> new_value(kv_elements);
     const std::size_t used = slot_cache_tokens[slot];
-    if (used != 0U) {
-      const std::size_t old_pitch =
-          extra.capacity * config.head_dim * sizeof(float);
-      const std::size_t new_pitch = new_cap * config.head_dim * sizeof(float);
-      const std::size_t copy_width = used * config.head_dim * sizeof(float);
-      RequireHip(hipMemcpy2DAsync(new_key.get(), new_pitch,
-                                  extra.key_cache.get(), old_pitch, copy_width,
-                                  rows, hipMemcpyDeviceToDevice, stream),
-                 "hipMemcpy2DAsync grow Qwen3-ASR slot key cache");
-      RequireHip(
-          hipMemcpy2DAsync(new_value.get(), new_pitch, extra.value_cache.get(),
-                           old_pitch, copy_width, rows, hipMemcpyDeviceToDevice,
-                           stream),
-          "hipMemcpy2DAsync grow Qwen3-ASR slot value cache");
-      // Wait for device copies before freeing old buffers on move assignment.
-      RequireHip(hipStreamSynchronize(stream),
-                 "hipStreamSynchronize grow Qwen3-ASR slot kv");
+    if (UseBf16Kv()) {
+      DeviceBuffer<hip_bfloat16> new_key(kv_elements);
+      DeviceBuffer<hip_bfloat16> new_value(kv_elements);
+      if (used != 0U) {
+        const std::size_t old_pitch =
+            extra.capacity * config.head_dim * sizeof(hip_bfloat16);
+        const std::size_t new_pitch =
+            new_cap * config.head_dim * sizeof(hip_bfloat16);
+        const std::size_t copy_width =
+            used * config.head_dim * sizeof(hip_bfloat16);
+        RequireHip(
+            hipMemcpy2DAsync(new_key.get(), new_pitch,
+                             extra.key_cache_bf16.get(), old_pitch, copy_width,
+                             rows, hipMemcpyDeviceToDevice, stream),
+            "hipMemcpy2DAsync grow Qwen3-ASR slot bf16 key cache");
+        RequireHip(
+            hipMemcpy2DAsync(new_value.get(), new_pitch,
+                             extra.value_cache_bf16.get(), old_pitch,
+                             copy_width, rows, hipMemcpyDeviceToDevice, stream),
+            "hipMemcpy2DAsync grow Qwen3-ASR slot bf16 value cache");
+        RequireHip(hipStreamSynchronize(stream),
+                   "hipStreamSynchronize grow Qwen3-ASR slot bf16 kv");
+      }
+      extra.key_cache_bf16 = std::move(new_key);
+      extra.value_cache_bf16 = std::move(new_value);
+    } else {
+      DeviceBuffer<float> new_key(kv_elements);
+      DeviceBuffer<float> new_value(kv_elements);
+      if (used != 0U) {
+        const std::size_t old_pitch =
+            extra.capacity * config.head_dim * sizeof(float);
+        const std::size_t new_pitch = new_cap * config.head_dim * sizeof(float);
+        const std::size_t copy_width = used * config.head_dim * sizeof(float);
+        RequireHip(
+            hipMemcpy2DAsync(new_key.get(), new_pitch, extra.key_cache.get(),
+                             old_pitch, copy_width, rows,
+                             hipMemcpyDeviceToDevice, stream),
+            "hipMemcpy2DAsync grow Qwen3-ASR slot key cache");
+        RequireHip(
+            hipMemcpy2DAsync(new_value.get(), new_pitch,
+                             extra.value_cache.get(), old_pitch, copy_width,
+                             rows, hipMemcpyDeviceToDevice, stream),
+            "hipMemcpy2DAsync grow Qwen3-ASR slot value cache");
+        // Wait for device copies before freeing old buffers on move assignment.
+        RequireHip(hipStreamSynchronize(stream),
+                   "hipStreamSynchronize grow Qwen3-ASR slot kv");
+      }
+      extra.key_cache = std::move(new_key);
+      extra.value_cache = std::move(new_value);
     }
-    extra.key_cache = std::move(new_key);
-    extra.value_cache = std::move(new_value);
     extra.capacity = new_cap;
   }
 
@@ -912,6 +965,8 @@ struct TextDecoderHipRuntime::Impl {
       extra.capacity = 0U;
       extra.key_cache.Reset(0U);
       extra.value_cache.Reset(0U);
+      extra.key_cache_bf16.Reset(0U);
+      extra.value_cache_bf16.Reset(0U);
     }
     for (std::size_t s = 1U; s < kMaxBatchSlots; ++s) {
       slot_cache_tokens[s] = 0U;
@@ -922,6 +977,10 @@ struct TextDecoderHipRuntime::Impl {
     }
   }
 
+  bool UseBf16Kv() const noexcept {
+    return quant_mode != TextDecodeQuantMode::kBf16;
+  }
+
   float* SlotKeyCache(std::size_t slot) const noexcept {
     return slot == 0U ? key_cache.get()
                       : extra_slots[slot - 1U].key_cache.get();
@@ -930,6 +989,16 @@ struct TextDecoderHipRuntime::Impl {
   float* SlotValueCache(std::size_t slot) const noexcept {
     return slot == 0U ? value_cache.get()
                       : extra_slots[slot - 1U].value_cache.get();
+  }
+
+  hip_bfloat16* SlotKeyCacheBf16(std::size_t slot) const noexcept {
+    return slot == 0U ? key_cache_bf16.get()
+                      : extra_slots[slot - 1U].key_cache_bf16.get();
+  }
+
+  hip_bfloat16* SlotValueCacheBf16(std::size_t slot) const noexcept {
+    return slot == 0U ? value_cache_bf16.get()
+                      : extra_slots[slot - 1U].value_cache_bf16.get();
   }
 
   std::size_t SlotCapacity(std::size_t slot) const noexcept {
@@ -995,6 +1064,8 @@ struct TextDecoderHipRuntime::Impl {
     }
     float* slot_keys = SlotKeyCache(slot);
     float* slot_values = SlotValueCache(slot);
+    hip_bfloat16* slot_keys_bf16 = SlotKeyCacheBf16(slot);
+    hip_bfloat16* slot_values_bf16 = SlotValueCacheBf16(slot);
     const std::size_t hidden_elements = tokens * config.hidden_size;
     const std::size_t ffn_elements = tokens * config.intermediate_size;
     LaunchTextRMSNorm(hidden.get(), layers.front().input_norm.values.get(),
@@ -1018,29 +1089,48 @@ struct TextDecoderHipRuntime::Impl {
                          .rows = config.num_key_value_heads * config.head_dim}};
       GemmFused(qkv.data(), 3U, bfloat16_scratch.get(), tokens,
                 config.hidden_size);
-      if (!LaunchTextQkNormRoPE(
-              q.get(), k.get(), v.get(), weights.q_norm.values.get(),
-              weights.k_norm.values.get(), tokens, config.num_attention_heads,
-              config.num_key_value_heads, config.head_dim, start_position,
-              config.rope_theta, config.rms_norm_eps, slot_keys, slot_values,
-              static_cast<std::uint32_t>(layer),
-              static_cast<std::uint32_t>(slot_capacity), stream)) {
-        throw std::runtime_error(
-            "Qwen3-ASR text q/k normalization shape is unsupported");
-      }
-      if (tokens != 1U ||
-          !LaunchTextDecodeAttention(
-              q.get(), slot_keys, slot_values, attention.get(),
-              bfloat16_scratch.get(), static_cast<std::uint32_t>(layer),
-              start_position, static_cast<std::uint32_t>(slot_capacity),
-              config.num_attention_heads, config.num_key_value_heads,
-              config.head_dim, stream)) {
-        LaunchTextBatchedAttention(
-            q.get(), slot_keys, slot_values, attention.get(),
+      if (UseBf16Kv()) {
+        if (!LaunchTextQkNormRoPEBf16Kv(
+                q.get(), k.get(), v.get(), weights.q_norm.values.get(),
+                weights.k_norm.values.get(), tokens, config.num_attention_heads,
+                config.num_key_value_heads, config.head_dim, start_position,
+                config.rope_theta, config.rms_norm_eps, slot_keys_bf16,
+                slot_values_bf16, static_cast<std::uint32_t>(layer),
+                static_cast<std::uint32_t>(slot_capacity), stream)) {
+          throw std::runtime_error(
+              "Qwen3-ASR text q/k normalization shape is unsupported");
+        }
+        LaunchTextBatchedAttentionBf16Kv(
+            q.get(), slot_keys_bf16, slot_values_bf16, attention.get(),
             bfloat16_scratch.get(), static_cast<std::uint32_t>(layer),
             start_position, tokens, static_cast<std::uint32_t>(slot_capacity),
             config.num_attention_heads, config.num_key_value_heads,
             config.head_dim, stream);
+      } else {
+        if (!LaunchTextQkNormRoPE(
+                q.get(), k.get(), v.get(), weights.q_norm.values.get(),
+                weights.k_norm.values.get(), tokens, config.num_attention_heads,
+                config.num_key_value_heads, config.head_dim, start_position,
+                config.rope_theta, config.rms_norm_eps, slot_keys, slot_values,
+                static_cast<std::uint32_t>(layer),
+                static_cast<std::uint32_t>(slot_capacity), stream)) {
+          throw std::runtime_error(
+              "Qwen3-ASR text q/k normalization shape is unsupported");
+        }
+        if (tokens != 1U ||
+            !LaunchTextDecodeAttention(
+                q.get(), slot_keys, slot_values, attention.get(),
+                bfloat16_scratch.get(), static_cast<std::uint32_t>(layer),
+                start_position, static_cast<std::uint32_t>(slot_capacity),
+                config.num_attention_heads, config.num_key_value_heads,
+                config.head_dim, stream)) {
+          LaunchTextBatchedAttention(
+              q.get(), slot_keys, slot_values, attention.get(),
+              bfloat16_scratch.get(), static_cast<std::uint32_t>(layer),
+              start_position, tokens, static_cast<std::uint32_t>(slot_capacity),
+              config.num_attention_heads, config.num_key_value_heads,
+              config.head_dim, stream);
+        }
       }
       Gemm(weights.o, bfloat16_scratch.get(), projection.get(), tokens,
            config.hidden_size, config.num_attention_heads * config.head_dim);
@@ -1150,20 +1240,39 @@ struct TextDecoderHipRuntime::Impl {
                          .output = v.get(),
                          .rows = config.num_key_value_heads * config.head_dim}};
       ok = LaunchGraphDecodeGemv(qkv.data(), 3U, bfloat16_scratch.get(),
-                                 config.hidden_size) &&
-           LaunchTextQkNormRoPEIndirectPos(
-               q.get(), k.get(), v.get(), weights.q_norm.values.get(),
-               weights.k_norm.values.get(), config.num_attention_heads,
-               config.num_key_value_heads, config.head_dim, device_pos,
-               config.rope_theta, config.rms_norm_eps, key_cache.get(),
-               value_cache.get(), static_cast<std::uint32_t>(layer),
-               static_cast<std::uint32_t>(maximum_tokens), stream) &&
-           LaunchTextDecodeAttentionIndirectPos(
-               q.get(), key_cache.get(), value_cache.get(), attention.get(),
-               bfloat16_scratch.get(), static_cast<std::uint32_t>(layer),
-               device_pos, static_cast<std::uint32_t>(maximum_tokens),
-               shared_capacity, config.num_attention_heads,
-               config.num_key_value_heads, config.head_dim, stream);
+                                 config.hidden_size);
+      if (ok) {
+        if (UseBf16Kv()) {
+          ok = LaunchTextQkNormRoPEIndirectPosBf16Kv(
+                   q.get(), k.get(), v.get(), weights.q_norm.values.get(),
+                   weights.k_norm.values.get(), config.num_attention_heads,
+                   config.num_key_value_heads, config.head_dim, device_pos,
+                   config.rope_theta, config.rms_norm_eps, key_cache_bf16.get(),
+                   value_cache_bf16.get(), static_cast<std::uint32_t>(layer),
+                   static_cast<std::uint32_t>(maximum_tokens), stream) &&
+               LaunchTextDecodeAttentionIndirectPosBf16Kv(
+                   q.get(), key_cache_bf16.get(), value_cache_bf16.get(),
+                   attention.get(), bfloat16_scratch.get(),
+                   static_cast<std::uint32_t>(layer), device_pos,
+                   static_cast<std::uint32_t>(maximum_tokens), shared_capacity,
+                   config.num_attention_heads, config.num_key_value_heads,
+                   config.head_dim, stream);
+        } else {
+          ok = LaunchTextQkNormRoPEIndirectPos(
+                   q.get(), k.get(), v.get(), weights.q_norm.values.get(),
+                   weights.k_norm.values.get(), config.num_attention_heads,
+                   config.num_key_value_heads, config.head_dim, device_pos,
+                   config.rope_theta, config.rms_norm_eps, key_cache.get(),
+                   value_cache.get(), static_cast<std::uint32_t>(layer),
+                   static_cast<std::uint32_t>(maximum_tokens), stream) &&
+               LaunchTextDecodeAttentionIndirectPos(
+                   q.get(), key_cache.get(), value_cache.get(), attention.get(),
+                   bfloat16_scratch.get(), static_cast<std::uint32_t>(layer),
+                   device_pos, static_cast<std::uint32_t>(maximum_tokens),
+                   shared_capacity, config.num_attention_heads,
+                   config.num_key_value_heads, config.head_dim, stream);
+        }
+      }
       if (!ok) {
         break;
       }
@@ -1430,6 +1539,8 @@ struct TextDecoderHipRuntime::Impl {
     const TextConfig& config = model.config.text;
     TextSlotAttentionArgs slot_args{};
     slot_args.slots = static_cast<std::uint32_t>(batch);
+    TextSlotAttentionBf16Args slot_args_bf16{};
+    slot_args_bf16.slots = static_cast<std::uint32_t>(batch);
     std::uint32_t max_sequence = 0U;
     std::array<bool, kMaxBatchSlots> seen_slots{};
     for (std::size_t b = 0U; b < batch; ++b) {
@@ -1452,10 +1563,17 @@ struct TextDecoderHipRuntime::Impl {
       if (pos >= cap) {
         throw std::length_error("Qwen3-ASR generation exceeds KV capacity");
       }
-      slot_args.key_caches[b] = SlotKeyCache(slot);
-      slot_args.value_caches[b] = SlotValueCache(slot);
-      slot_args.positions[b] = static_cast<std::uint32_t>(pos);
-      slot_args.capacities[b] = static_cast<std::uint32_t>(cap);
+      if (UseBf16Kv()) {
+        slot_args_bf16.key_caches[b] = SlotKeyCacheBf16(slot);
+        slot_args_bf16.value_caches[b] = SlotValueCacheBf16(slot);
+        slot_args_bf16.positions[b] = static_cast<std::uint32_t>(pos);
+        slot_args_bf16.capacities[b] = static_cast<std::uint32_t>(cap);
+      } else {
+        slot_args.key_caches[b] = SlotKeyCache(slot);
+        slot_args.value_caches[b] = SlotValueCache(slot);
+        slot_args.positions[b] = static_cast<std::uint32_t>(pos);
+        slot_args.capacities[b] = static_cast<std::uint32_t>(cap);
+      }
       max_sequence =
           std::max(max_sequence, static_cast<std::uint32_t>(pos + 1U));
     }
@@ -1488,39 +1606,71 @@ struct TextDecoderHipRuntime::Impl {
                          .rows = config.num_key_value_heads * config.head_dim}};
       GemmFusedBatchedDecode(qkv.data(), 3U, bfloat16_scratch.get(), batch,
                              config.hidden_size);
-      if (!LaunchTextQkNormRoPEBatched(
-              q.get(), k.get(), v.get(), weights.q_norm.values.get(),
-              weights.k_norm.values.get(), config.num_attention_heads,
-              config.num_key_value_heads, config.head_dim, config.rope_theta,
-              config.rms_norm_eps, slot_args, static_cast<std::uint32_t>(layer),
-              stream)) {
-        throw std::runtime_error(
-            "Qwen3-ASR batched q/k normalization shape is unsupported");
-      }
-      if (!LaunchTextAttentionBatched(
-              q.get(), attention.get(), bfloat16_scratch.get(), slot_args,
-              static_cast<std::uint32_t>(layer), config.num_attention_heads,
-              config.num_key_value_heads, config.head_dim, max_sequence,
-              stream)) {
-        const std::size_t q_stride =
-            static_cast<std::size_t>(config.num_attention_heads) *
-            config.head_dim;
-        for (std::size_t b = 0U; b < batch; ++b) {
-          const float* q_slot = q.get() + (b * q_stride);
-          float* attn_slot = attention.get() + (b * q_stride);
-          hip_bfloat16* bf16_slot = bfloat16_scratch.get() + (b * q_stride);
-          if (!LaunchTextDecodeAttention(
+      if (UseBf16Kv()) {
+        if (!LaunchTextQkNormRoPEBatchedBf16Kv(
+                q.get(), k.get(), v.get(), weights.q_norm.values.get(),
+                weights.k_norm.values.get(), config.num_attention_heads,
+                config.num_key_value_heads, config.head_dim, config.rope_theta,
+                config.rms_norm_eps, slot_args_bf16,
+                static_cast<std::uint32_t>(layer), stream)) {
+          throw std::runtime_error(
+              "Qwen3-ASR batched q/k normalization shape is unsupported");
+        }
+        if (!LaunchTextAttentionBatchedBf16Kv(
+                q.get(), attention.get(), bfloat16_scratch.get(),
+                slot_args_bf16, static_cast<std::uint32_t>(layer),
+                config.num_attention_heads, config.num_key_value_heads,
+                config.head_dim, max_sequence, stream)) {
+          const std::size_t q_stride =
+              static_cast<std::size_t>(config.num_attention_heads) *
+              config.head_dim;
+          for (std::size_t b = 0U; b < batch; ++b) {
+            const float* q_slot = q.get() + (b * q_stride);
+            float* attn_slot = attention.get() + (b * q_stride);
+            hip_bfloat16* bf16_slot = bfloat16_scratch.get() + (b * q_stride);
+            LaunchTextBatchedAttentionBf16Kv(
+                q_slot, slot_args_bf16.key_caches[b],
+                slot_args_bf16.value_caches[b], attn_slot, bf16_slot,
+                static_cast<std::uint32_t>(layer), slot_args_bf16.positions[b],
+                1U, slot_args_bf16.capacities[b], config.num_attention_heads,
+                config.num_key_value_heads, config.head_dim, stream);
+          }
+        }
+      } else {
+        if (!LaunchTextQkNormRoPEBatched(
+                q.get(), k.get(), v.get(), weights.q_norm.values.get(),
+                weights.k_norm.values.get(), config.num_attention_heads,
+                config.num_key_value_heads, config.head_dim, config.rope_theta,
+                config.rms_norm_eps, slot_args,
+                static_cast<std::uint32_t>(layer), stream)) {
+          throw std::runtime_error(
+              "Qwen3-ASR batched q/k normalization shape is unsupported");
+        }
+        if (!LaunchTextAttentionBatched(
+                q.get(), attention.get(), bfloat16_scratch.get(), slot_args,
+                static_cast<std::uint32_t>(layer), config.num_attention_heads,
+                config.num_key_value_heads, config.head_dim, max_sequence,
+                stream)) {
+          const std::size_t q_stride =
+              static_cast<std::size_t>(config.num_attention_heads) *
+              config.head_dim;
+          for (std::size_t b = 0U; b < batch; ++b) {
+            const float* q_slot = q.get() + (b * q_stride);
+            float* attn_slot = attention.get() + (b * q_stride);
+            hip_bfloat16* bf16_slot = bfloat16_scratch.get() + (b * q_stride);
+            if (!LaunchTextDecodeAttention(
+                    q_slot, slot_args.key_caches[b], slot_args.value_caches[b],
+                    attn_slot, bf16_slot, static_cast<std::uint32_t>(layer),
+                    slot_args.positions[b], slot_args.capacities[b],
+                    config.num_attention_heads, config.num_key_value_heads,
+                    config.head_dim, stream)) {
+              LaunchTextBatchedAttention(
                   q_slot, slot_args.key_caches[b], slot_args.value_caches[b],
                   attn_slot, bf16_slot, static_cast<std::uint32_t>(layer),
-                  slot_args.positions[b], slot_args.capacities[b],
+                  slot_args.positions[b], 1U, slot_args.capacities[b],
                   config.num_attention_heads, config.num_key_value_heads,
-                  config.head_dim, stream)) {
-            LaunchTextBatchedAttention(
-                q_slot, slot_args.key_caches[b], slot_args.value_caches[b],
-                attn_slot, bf16_slot, static_cast<std::uint32_t>(layer),
-                slot_args.positions[b], 1U, slot_args.capacities[b],
-                config.num_attention_heads, config.num_key_value_heads,
-                config.head_dim, stream);
+                  config.head_dim, stream);
+            }
           }
         }
       }
@@ -1681,6 +1831,8 @@ struct TextDecoderHipRuntime::Impl {
   DeviceBuffer<float> gemv_input;
   DeviceBuffer<float> key_cache;
   DeviceBuffer<float> value_cache;
+  DeviceBuffer<hip_bfloat16> key_cache_bf16;
+  DeviceBuffer<hip_bfloat16> value_cache_bf16;
   DeviceBuffer<float> logits;
   DeviceBuffer<float> batched_logits;
   std::size_t batched_logits_rows{0U};
